@@ -1,0 +1,13 @@
+--- a/ui/src/api/hooks/useAgentBuildingBlocks.ts
++++ b/ui/src/api/hooks/useAgentBuildingBlocks.ts
+@@ -28,7 +28,9 @@
+     apiClient.agentBuildingBlocks.harnesses(namespace),
+   );
+   const harness = harnesses.data?.find((candidate) => candidate.ref === `${namespace}/${refName}`);
+-  return harness && harness.runtime === "kagent";
++  // BYO harness runs a kagent runtime adapter (golang-adk), which takes files.
++  // Files remain hidden only for codex/claude, whose runtimes do not.
++  return harness && (harness.runtime === "kagent" || harness.runtime === "byo");
+ }
+ 
+ /** The agent templates in one namespace, or in every observed namespace. */

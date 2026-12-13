@@ -1,0 +1,23 @@
+--- a/go/adk/pkg/models/openai_responses.go
++++ b/go/adk/pkg/models/openai_responses.go
+@@ -346,17 +346,10 @@
+ 			if v.Delta == "" {
+ 				continue
+ 			}
++			// JANGAN emit partial Thought per-delta: downstream (A2A/UI) memperlakukan
++			// setiap partial sebagai message baru → bubble spam per token. Kumpulkan
++			// saja; blok Thought utuh dikirim SEKALI di finalParts.
+ 			aggregatedThought.WriteString(v.Delta)
+-			if !yield(&model.LLMResponse{
+-				Partial:      true,
+-				TurnComplete: false,
+-				Content: &genai.Content{
+-					Role:  string(genai.RoleModel),
+-					Parts: []*genai.Part{{Text: v.Delta, Thought: true}},
+-				},
+-			}, nil) {
+-				return
+-			}
+ 		case responses.ResponseTextDeltaEvent:
+ 			if v.Delta == "" {
+ 				continue
