@@ -21,11 +21,14 @@ jobs:
           tar xzf kagent.tgz
           mv kagent-1.0.2 src
 
-      - name: Apply CoT visibility patches
+      - name: Apply harness patches
         run: |
-          patch -p1 --batch -d src < "$GITHUB_WORKSPACE/patches/0001-openai-responses-reasoning-summary.patch"
-          patch -p1 --batch -d src < "$GITHUB_WORKSPACE/patches/0002-openai-responses-reasoning-summary-tests.patch"
-          grep -n "ResponseReasoningItem\|aggregatedThought\|Reasoning.Summary" src/go/adk/pkg/models/openai_responses.go | head
+          for f in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            echo "== applying $(basename "$f")"
+            patch -p1 --batch -d src < "$f"
+          done
+          grep -c "timeinject" src/go/adk/pkg/runner/adapter.go
+          go version 2>/dev/null || true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -45,7 +48,7 @@ jobs:
           file: src/go/Dockerfile
           platforms: linux/arm64
           push: true
-          tags: ${{ env.IMAGE }}:cot-1
+          tags: ${{ env.IMAGE }}:cot-2
           build-args: BUILD_PACKAGE=adk/cmd/main.go
 
       - name: Emit digest for Harness pin

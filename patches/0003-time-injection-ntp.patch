@@ -1,0 +1,252 @@
+--- /dev/null
++++ a/go/adk/pkg/timeinject/timeinject.go
+@@ -0,0 +1,229 @@
++// Package timeinject prepends an NTP-sourced runtime timestamp block to the
++// latest user message of every model request (BeforeModel callback):
++//
++//	Current Time: 2026-12-13T23:59:59+07:00 (Sun)
++//	Timezone: Asia/Jakarta
++//
++// Time ALWAYS comes from an NTP server — never the local system clock. The
++// server list is configurable via KAGENT_TIME_NTP_SERVERS (CSV; host or
++// host:port). If every server fails, the block says so explicitly.
++package timeinject
++
++import (
++	"context"
++	"encoding/binary"
++	"fmt"
++	"log/slog"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	"google.golang.org/adk/v2/agent"
++	"google.golang.org/adk/v2/agent/llmagent"
++	"google.golang.org/adk/v2/model"
++	"google.golang.org/adk/v2/plugin"
++	"google.golang.org/genai"
++)
++
++const (
++	EnvServers = "KAGENT_TIME_NTP_SERVERS"
++	EnvOffset  = "KAGENT_TIME_UTC_OFFSET" // "+07:00" or "+0700"
++	EnvTZName  = "KAGENT_TIME_TZ_NAME"
++
++	defaultServers = "time.cloudflare.com,ntp.ubuntu.com,pool.ntp.org"
++	defaultOffset  = "+07:00"
++	defaultTZName  = "Asia/Jakarta"
++
++	blockPfx = "Current Time: "
++
++	ntpPacketSize     = 48
++	ntpEpochDeltaSecs = 2208988800
++
++	perServerTimeout = 800 * time.Millisecond
++	cacheTTL         = 5 * time.Second
++)
++
++type provider struct {
++	servers   []string
++	offsetS   int
++	isoOffset string // "+07:00"
++	tzName    string
++	perSrvT   time.Duration
++
++	mu        sync.Mutex
++	lastUTC   time.Time
++	lastAt    time.Time
++	lastValid bool
++}
++
++// NewFromEnv builds the ADK plugin using env configuration. Returns nil plugin
++// when disabled (KAGENT_TIME_NTP_SERVERS="off").
++func NewFromEnv(log *slog.Logger) (*plugin.Plugin, error) {
++	servers := strings.TrimSpace(os.Getenv(EnvServers))
++	if strings.EqualFold(servers, "off") {
++		return nil, nil
++	}
++	if servers == "" {
++		servers = defaultServers
++	}
++	off := strings.TrimSpace(os.Getenv(EnvOffset))
++	if off == "" {
++		off = defaultOffset
++	}
++	offSecs, iso, err := parseOffset(off)
++	if err != nil {
++		off, offSecs, iso = defaultOffset, 7*3600, "+07:00"
++	}
++	tz := strings.TrimSpace(os.Getenv(EnvTZName))
++	if tz == "" {
++		tz = defaultTZName
++	}
++	p := &provider{
++		servers:   strings.Split(servers, ","),
++		offsetS:   offSecs,
++		isoOffset: iso,
++		tzName:    tz,
++		perSrvT:   perServerTimeout,
++	}
++	if log == nil {
++		log = slog.Default()
++	}
++	return plugin.New(plugin.Config{
++		Name:                "kagent-time-injection",
++		BeforeModelCallback: llmagent.BeforeModelCallback(p.beforeModel),
++	})
++}
++
++func parseOffset(s string) (secs int, iso string, err error) {
++	sign := 1
++	rest := s
++	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
++		if s[0] == '-' {
++			sign = -1
++		}
++		rest = s[1:]
++	}
++	rest = strings.ReplaceAll(rest, ":", "")
++	if len(rest) != 4 {
++		return 0, "", fmt.Errorf("invalid offset %q (want +07:00 or +0700)", s)
++	}
++	var h, m int
++	if _, err := fmt.Sscanf(rest, "%02d%02d", &h, &m); err != nil {
++		return 0, "", err
++	}
++	secs = sign * (h*3600 + m*60)
++	iso = fmt.Sprintf("%c%02d:%02d", s[0], h, m)
++	return secs, iso, nil
++}
++
++// nowNTP returns current time sourced from NTP (never the local clock).
++// Short reuse (<=cacheTTL) advances the last NTP reading monotonically.
++func (p *provider) nowNTP() (time.Time, string, error) {
++	p.mu.Lock()
++	if p.lastValid && time.Since(p.lastAt) < cacheTTL {
++		t := p.lastUTC.Add(time.Since(p.lastAt))
++		p.mu.Unlock()
++		return t, "cached", nil
++	}
++	p.mu.Unlock()
++
++	var firstErr error
++	for i := range p.servers {
++		s := strings.TrimSpace(p.servers[i])
++		if s == "" {
++			continue
++		}
++		t, err := queryNTP(context.Background(), s, p.perSrvT)
++		if err != nil {
++			if firstErr == nil {
++				firstErr = err
++			}
++			continue
++		}
++		p.mu.Lock()
++		p.lastUTC, p.lastAt, p.lastValid = t, time.Now(), true
++		p.mu.Unlock()
++		return t, s, nil
++	}
++	if firstErr == nil {
++		firstErr = fmt.Errorf("no NTP servers configured")
++	}
++	return time.Time{}, "", firstErr
++}
++
++// queryNTP performs one SNTP (RFC 5905 client) exchange over UDP.
++func queryNTP(ctx context.Context, server string, timeout time.Duration) (time.Time, error) {
++	if _, _, err := net.SplitHostPort(server); err != nil {
++		server = net.JoinHostPort(server, "123")
++	}
++	d := net.Dialer{Timeout: timeout}
++	conn, err := d.DialContext(ctx, "udp", server)
++	if err != nil {
++		return time.Time{}, err
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(timeout))
++
++	req := make([]byte, ntpPacketSize)
++	req[0] = 0x1B // LI=0, VN=3, Mode=3 (client)
++
++	if _, err := conn.Write(req); err != nil {
++		return time.Time{}, err
++	}
++	var resp [ntpPacketSize]byte
++	if _, err := conn.Read(resp[:]); err != nil {
++		return time.Time{}, err
++	}
++	secs := binary.BigEndian.Uint32(resp[40:44])
++	frac := binary.BigEndian.Uint32(resp[44:48])
++	if secs < ntpEpochDeltaSecs {
++		return time.Time{}, fmt.Errorf("implausible NTP seconds %d from %s", secs, server)
++	}
++	unixNanos := int64(secs-ntpEpochDeltaSecs)*1_000_000_000 + int64(uint64(frac)*1_000_000_000>>32)
++	return time.Unix(0, unixNanos).UTC(), nil
++}
++
++// beforeModel prepends the runtime timestamp block to the latest user TEXT
++// content. Tool-loop turns (trailing FunctionResponse content) are skipped,
++// as is content already stamped earlier in this turn.
++func (p *provider) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
++	if req == nil || len(req.Contents) == 0 {
++		return nil, nil
++	}
++	var block string
++	if t, _, err := p.nowNTP(); err == nil {
++		t = t.UTC().Add(time.Duration(p.offsetS) * time.Second)
++		block = fmt.Sprintf("%s%s (%s)\nTimezone: %s",
++			blockPfx, rfcOffset(t, p.isoOffset), t.Format("Mon"), p.tzName)
++	} else {
++		block = fmt.Sprintf("%sntp-error (%v)\nTimezone: %s", blockPfx, err, p.tzName)
++	}
++
++	for i := len(req.Contents) - 1; i >= 0; i-- {
++		c := req.Contents[i]
++		if c == nil || c.Role != genai.RoleUser || len(c.Parts) == 0 {
++			continue
++		}
++		first := c.Parts[0]
++		if first == nil || first.Text == "" {
++			continue
++		}
++		if strings.HasPrefix(first.Text, blockPfx) {
++			return nil, nil // already stamped this turn
++		}
++		// Clone so the stamp lives only in this request.
++		np := *first
++		np.Text = block + "\n" + np.Text
++		nc := *c
++		nc.Parts = append([]*genai.Part{&np}, c.Parts[1:]...)
++		req.Contents[i] = &nc
++		return nil, nil
++	}
++	return nil, nil
++}
++
++func rfcOffset(t time.Time, iso string) string {
++	return t.Format("2006-01-02T15:04:05") + iso
++}
+--- a/go/adk/pkg/runner/adapter.go
++++ b/go/adk/pkg/runner/adapter.go
+@@ -17,6 +17,7 @@
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/controllerclient"
+ 	kagentmemory "github.com/kagent-dev/kagent/go/adk/pkg/memory"
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/sts"
++	"github.com/kagent-dev/kagent/go/adk/pkg/timeinject"
+ 	configv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/config/v1"
+ 	"github.com/kagent-dev/kagent/go/pkg/logging"
+ )
+@@ -82,6 +83,9 @@
+ 	}
+ 
+ 	var adkPlugins []*adkplugin.Plugin
++	if tp, err := timeinject.NewFromEnv(log); err == nil && tp != nil {
++		adkPlugins = append(adkPlugins, tp)
++	}
+ 	if stsPlugin != nil {
+ 		p, err := stsPlugin.ADKPlugin()
+ 		if err != nil {

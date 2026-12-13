@@ -1,0 +1,124 @@
+--- /dev/null
++++ a/go/adk/pkg/timeinject/timeinject_test.go
+@@ -0,0 +1,121 @@
++package timeinject
++
++import (
++	"context"
++	"encoding/binary"
++	"net"
++	"regexp"
++	"testing"
++	"time"
++
++	"google.golang.org/adk/v2/model"
++	"google.golang.org/genai"
++)
++
++func fakeNTPServer(t *testing.T) string {
++	t.Helper()
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("listen: %v", err)
++	}
++	t.Cleanup(func() { pc.Close() })
++	go func() {
++		buf := make([]byte, ntpPacketSize)
++		for {
++			_, addr, err := pc.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			resp := make([]byte, ntpPacketSize)
++			resp[0] = 0x24
++			binary.BigEndian.PutUint32(resp[40:44], uint32(time.Now().Unix())+ntpEpochDeltaSecs)
++			_, _ = pc.WriteTo(resp, addr)
++		}
++	}()
++	return pc.LocalAddr().String()
++}
++
++func testProvider(t *testing.T) *provider {
++	t.Helper()
++	addr := fakeNTPServer(t)
++	offSecs, iso, err := parseOffset("+07:00")
++	if err != nil {
++		t.Fatalf("parseOffset: %v", err)
++	}
++	return &provider{servers: []string{addr}, offsetS: offSecs, isoOffset: iso, tzName: "Asia/Jakarta", perSrvT: 500 * time.Millisecond}
++}
++
++var blockRE = regexp.MustCompile(`^Current Time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+07:00 \((Mon|Tue|Wed|Thu|Fri|Sat|Sun)\)\nTimezone: Asia/Jakarta\n`)
++
++func TestBeforeModelStampsLatestUserText(t *testing.T) {
++	p := testProvider(t)
++	req := &model.LLMRequest{Contents: []*genai.Content{
++		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "hi"}}},
++	}}
++	if _, err := p.beforeModel(nil, req); err != nil {
++		t.Fatalf("beforeModel: %v", err)
++	}
++	got := req.Contents[0].Parts[0].Text
++	if !blockRE.MatchString(got) {
++		t.Fatalf("block = %q", got)
++	}
++	if got[len(blockRE.FindString(got)):] != "hi" {
++		t.Fatalf("user text not preserved: %q", got)
++	}
++}
++
++func TestBeforeModelIdempotent(t *testing.T) {
++	p := testProvider(t)
++	orig := "Current Time: 2026-12-09T00:00:00+07:00 (Wed)\nTimezone: Asia/Jakarta\nolder"
++	req := &model.LLMRequest{Contents: []*genai.Content{
++		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: orig}}},
++	}}
++	if _, err := p.beforeModel(nil, req); err != nil {
++		t.Fatalf("beforeModel: %v", err)
++	}
++	if req.Contents[0].Parts[0].Text != orig {
++		t.Fatalf("re-stamped: %q", req.Contents[0].Parts[0].Text)
++	}
++}
++
++func TestBeforeModelSkipsToolResponseTurn(t *testing.T) {
++	p := testProvider(t)
++	stamped := "Current Time: 2026-12-09T00:00:00+07:00 (Wed)\nTimezone: Asia/Jakarta\nq"
++	req := &model.LLMRequest{Contents: []*genai.Content{
++		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: stamped}}},
++		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: "t", Response: map[string]any{}}}}},
++	}}
++	if _, err := p.beforeModel(nil, req); err != nil {
++		t.Fatalf("beforeModel: %v", err)
++	}
++	if req.Contents[1].Parts[0].FunctionResponse == nil {
++		t.Fatalf("unexpected injection into tool turn: %#v", req.Contents[1])
++	}
++}
++
++func TestNowNTPFailsExplicitlyWhenNoServer(t *testing.T) {
++	p := &provider{servers: []string{"127.0.0.1:1"}, perSrvT: 200 * time.Millisecond, tzName: "Asia/Jakarta"}
++	if _, _, err := p.nowNTP(); err == nil {
++		t.Fatal("expected error from unreachable NTP server")
++	}
++}
++
++func TestParseOffset(t *testing.T) {
++	for _, in := range []string{"+07:00", "+0700"} {
++		secs, iso, err := parseOffset(in)
++		if err != nil || secs != 25200 || iso != "+07:00" {
++			t.Fatalf("%s -> %d %q %v", in, secs, iso, err)
++		}
++	}
++}
++
++func TestQueryNTPUsesServerNotLocal(t *testing.T) {
++	addr := fakeNTPServer(t)
++	got, err := queryNTP(context.Background(), addr, time.Second)
++	if err != nil {
++		t.Fatalf("queryNTP: %v", err)
++	}
++	if time.Since(got) > 30*time.Second || time.Since(got) < -30*time.Second {
++		t.Fatalf("far from now: %v", got)
++	}
++}
