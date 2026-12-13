@@ -1,6 +1,16 @@
 --- a/go/adk/pkg/timeinject/timeinject.go
 +++ b/go/adk/pkg/timeinject/timeinject.go
-@@ -38,7 +38,7 @@
+@@ -1,8 +1,7 @@
+ // Package timeinject prepends an NTP-sourced runtime timestamp block to the
+ // latest user message of every model request (BeforeModel callback):
+ //
+-//	Current Time: 2026-12-13T23:59:59+07:00 (Sun)
+-//	Timezone: Asia/Jakarta
++//	Current Time: Asia/Jakarta;Sun;2026-Dec-13T23:59:59+07:00
+ //
+ // Time ALWAYS comes from a remote time authority — never the local system
+ // clock. Transports per server entry in KAGENT_TIME_NTP_SERVERS (CSV):
+@@ -38,7 +37,7 @@
  	EnvOffset  = "KAGENT_TIME_UTC_OFFSET" // "+07:00" or "+0700"
  	EnvTZName  = "KAGENT_TIME_TZ_NAME"
  
@@ -9,7 +19,7 @@
  	defaultOffset  = "+07:00"
  	defaultTZName  = "Asia/Jakarta"
  
-@@ -224,11 +224,28 @@
+@@ -224,11 +223,28 @@
  	if err != nil {
  		return time.Time{}, err
  	}
@@ -42,7 +52,7 @@
  	}
  	if err := json.Unmarshal(body, &doc); err != nil {
  		return time.Time{}, fmt.Errorf("%s: bad json: %v", url, err)
-@@ -236,22 +253,40 @@
+@@ -236,22 +252,40 @@
  	switch {
  	case doc.UnixTime > 0:
  		return time.Unix(doc.UnixTime, 0).UTC(), nil
@@ -54,11 +64,6 @@
 -		// truncate fractional overflow beyond 6 digits tolerated by RFC3339Nano
 -		if t, err := time.Parse("2006-01-02T15:04:05.999999999Z07:00", doc.UTCDatetime); err == nil {
 -			return t.UTC(), nil
--		}
--		return time.Time{}, fmt.Errorf("%s: bad utc_datetime %q", url, doc.UTCDatetime)
--	case doc.Datetime != "":
--		if t, err := time.Parse(time.RFC3339, doc.Datetime); err == nil {
--			return t.UTC(), nil
 +	default:
 +		for _, v := range []string{doc.UTCDatetime, doc.Datetime, doc.CurrentDateTime, doc.ServerNow} {
 +			if v == "" {
@@ -67,7 +72,11 @@
 +			if t, err := parseTimeString(v); err == nil {
 +				return t.UTC(), nil
 +			}
-+		}
+ 		}
+-		return time.Time{}, fmt.Errorf("%s: bad utc_datetime %q", url, doc.UTCDatetime)
+-	case doc.Datetime != "":
+-		if t, err := time.Parse(time.RFC3339, doc.Datetime); err == nil {
+-			return t.UTC(), nil
 +		return time.Time{}, fmt.Errorf("%s: no usable time field (unixtime/utc_datetime/dateTime/currentDateTime)", url)
 +	}
 +}
@@ -97,3 +106,24 @@
  }
  
  // beforeModel prepends the runtime timestamp block to the latest user TEXT
+@@ -264,10 +298,10 @@
+ 	var block string
+ 	if t, _, err := p.nowNTP(); err == nil {
+ 		t = t.UTC().Add(time.Duration(p.offsetS) * time.Second)
+-		block = fmt.Sprintf("%s%s (%s)\nTimezone: %s",
+-			blockPfx, rfcOffset(t, p.isoOffset), t.Format("Mon"), p.tzName)
++		block = fmt.Sprintf("%s%s;%s;%s",
++			blockPfx, p.tzName, t.Format("Mon"), rfcOffset(t, p.isoOffset))
+ 	} else {
+-		block = fmt.Sprintf("%sntp-error (%v)\nTimezone: %s", blockPfx, err, p.tzName)
++		block = fmt.Sprintf("%s%s;ntp-error: %v", blockPfx, p.tzName, err)
+ 	}
+ 
+ 	for i := len(req.Contents) - 1; i >= 0; i-- {
+@@ -294,5 +328,5 @@
+ }
+ 
+ func rfcOffset(t time.Time, iso string) string {
+-	return t.Format("2006-01-02T15:04:05") + iso
++	return t.Format("2006-Jan-02T15:04:05") + iso
+ }
