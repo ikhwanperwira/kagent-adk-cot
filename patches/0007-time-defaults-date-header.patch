@@ -1,0 +1,99 @@
+--- a/go/adk/pkg/timeinject/timeinject.go
++++ b/go/adk/pkg/timeinject/timeinject.go
+@@ -38,7 +38,7 @@
+ 	EnvOffset  = "KAGENT_TIME_UTC_OFFSET" // "+07:00" or "+0700"
+ 	EnvTZName  = "KAGENT_TIME_TZ_NAME"
+ 
+-	defaultServers = "https://worldtimeapi.org/api/timezone/UTC,time.cloudflare.com,ntp.ubuntu.com,pool.ntp.org"
++	defaultServers = "https://www.google.com,https://www.cloudflare.com,https://timeapi.io/api/Time/current/zone?timeZone=UTC,time.cloudflare.com"
+ 	defaultOffset  = "+07:00"
+ 	defaultTZName  = "Asia/Jakarta"
+ 
+@@ -224,11 +224,28 @@
+ 	if err != nil {
+ 		return time.Time{}, err
+ 	}
++	// Jalur utama: JSON time API (worldtimeapi/timeapi, ...).
++	if t, berr := bodyToTime(url, body); berr == nil {
++		return t.UTC(), nil
++	}
++	// Fallback: header Date origin — nginx/CDN/gateway manapun (google.com,
++	// cloudflare.com, ...) menyajikan waktu tersinkron NTP di sana.
++	if hdr := resp.Header.Get("Date"); hdr != "" {
++		if th, herr := http.ParseTime(hdr); herr == nil {
++			return th.UTC(), nil
++		}
++	}
++	return time.Time{}, fmt.Errorf("%s: no usable time source (json + Date header)", url)
++}
++
++// bodyToTime parses supported JSON time API payloads (worldtimeapi/timeapi).
++func bodyToTime(url string, body []byte) (time.Time, error) {
+ 	var doc struct {
+-		UnixTime    int64  `json:"unixtime"`
+-		UTCDatetime string `json:"utc_datetime"`
+-		Datetime    string `json:"dateTime"`
+-		ServerNow   string `json:"date"`
++		UnixTime        int64  `json:"unixtime"`
++		UTCDatetime     string `json:"utc_datetime"`
++		Datetime        string `json:"dateTime"`
++		CurrentDateTime string `json:"currentDateTime"`
++		ServerNow       string `json:"date"`
+ 	}
+ 	if err := json.Unmarshal(body, &doc); err != nil {
+ 		return time.Time{}, fmt.Errorf("%s: bad json: %v", url, err)
+@@ -236,22 +253,40 @@
+ 	switch {
+ 	case doc.UnixTime > 0:
+ 		return time.Unix(doc.UnixTime, 0).UTC(), nil
+-	case doc.UTCDatetime != "":
+-		// e.g. "2026-12-13T12:05:01.123456+00:00"
+-		if t, err := time.Parse(time.RFC3339, doc.UTCDatetime); err == nil {
+-			return t.UTC(), nil
+-		}
+-		// truncate fractional overflow beyond 6 digits tolerated by RFC3339Nano
+-		if t, err := time.Parse("2006-01-02T15:04:05.999999999Z07:00", doc.UTCDatetime); err == nil {
+-			return t.UTC(), nil
+-		}
+-		return time.Time{}, fmt.Errorf("%s: bad utc_datetime %q", url, doc.UTCDatetime)
+-	case doc.Datetime != "":
+-		if t, err := time.Parse(time.RFC3339, doc.Datetime); err == nil {
+-			return t.UTC(), nil
++	default:
++		for _, v := range []string{doc.UTCDatetime, doc.Datetime, doc.CurrentDateTime, doc.ServerNow} {
++			if v == "" {
++				continue
++			}
++			if t, err := parseTimeString(v); err == nil {
++				return t.UTC(), nil
++			}
++		}
++		return time.Time{}, fmt.Errorf("%s: no usable time field (unixtime/utc_datetime/dateTime/currentDateTime)", url)
++	}
++}
++
++// parseTimeString tolerates RFC3339, RFC3339Nano, fractional overruns and
++// offset-less ISO strings (those parse as UTC by Go's time.Parse).
++func parseTimeString(s string) (time.Time, error) {
++	s = strings.TrimSpace(s)
++	layouts := []string{
++		time.RFC3339Nano,
++		time.RFC3339,
++		"2006-01-02T15:04:05.999999999Z0700",
++		"2006-01-02T15:04:05.999999999",
++		"2006-01-02T15:04:05",
++		"2006-01-02",
++	}
++	var lastErr error
++	for _, layout := range layouts {
++		if t, err := time.Parse(layout, s); err == nil {
++			return t, nil
++		} else {
++			lastErr = err
+ 		}
+ 	}
+-	return time.Time{}, fmt.Errorf("%s: no usable time field (unixtime/utc_datetime/dateTime)", url)
++	return time.Time{}, lastErr
+ }
+ 
+ // beforeModel prepends the runtime timestamp block to the latest user TEXT

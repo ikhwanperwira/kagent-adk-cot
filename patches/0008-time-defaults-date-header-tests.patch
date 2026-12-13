@@ -1,0 +1,77 @@
+--- a/go/adk/pkg/timeinject/timeinject_test.go
++++ b/go/adk/pkg/timeinject/timeinject_test.go
+@@ -7,6 +7,7 @@
+ 	"net"
+ 	"net/http"
+ 	"net/http/httptest"
++	"os"
+ 	"regexp"
+ 	"testing"
+ 	"time"
+@@ -146,6 +147,24 @@
+ 	return srv
+ }
+ 
++func TestQueryHTTPTimeDateHeaderFallback(t *testing.T) {
++	want := time.Date(2026, 12, 13, 12, 30, 0, 0, time.UTC)
++	srv := newFakeHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
++		// bukan JSON (gateway generik) → jalur fallback header Date harus berdiri
++		w.Header().Set("Date", want.Format(http.TimeFormat))
++		w.Header().Set("Content-Type", "text/html; charset=utf-8")
++		fmt.Fprint(w, `<html><body>gateway page</body></html>`)
++	})
++	p := &provider{perSrvT: 2 * time.Second}
++	tm, err := p.queryServer(context.Background(), srv.URL)
++	if err != nil {
++		t.Fatalf("queryServer https: %v", err)
++	}
++	if !tm.Equal(want) {
++		t.Fatalf("date-header fallback failed: %v", tm.UTC())
++	}
++}
++
+ func TestParseOffset(t *testing.T) {
+ 	for _, in := range []string{"+07:00", "+0700"} {
+ 		secs, iso, err := parseOffset(in)
+@@ -165,3 +184,41 @@
+ 		t.Fatalf("far from now: %v", got)
+ 	}
+ }
++
++func TestParseTimeStringShapes(t *testing.T) {
++	cases := map[string]bool{
++		"2026-12-13T12:34:56.789012+00:00": true,
++		"2026-12-13T12:34:56.7890123Z":      true,
++		"2026-12-13T12:34:56Z":              true,
++		"2026-12-13T12:34:56":               true,
++		"bukan tanggal":                     false,
++	}
++	for s, ok := range cases {
++		_, err := parseTimeString(s)
++		if (err == nil) != ok {
++			t.Errorf("parseTimeString(%q) ok=%v err=%v", s, ok, err)
++		}
++	}
++}
++
++// LIVE (opt-in): verifikasi dua default server HTTPS beneran hidup dan bentuk
++// payloadnya parsabel. Jalankan: LIVE=1 go test ./adk/pkg/timeinject/ -run Live
++func TestLiveHTTPTimeDefaults(t *testing.T) {
++	if os.Getenv("LIVE") != "1" {
++		t.Skip("set LIVE=1 untuk live-check")
++	}
++	for _, u := range []string{
++		"https://www.google.com",
++		"https://www.cloudflare.com",
++		"https://timeapi.io/api/Time/current/zone?timeZone=UTC",
++	} {
++		tm, _, err := (&provider{servers: []string{u}, perSrvT: 8 * time.Second}).nowNTP()
++		if err != nil {
++			t.Errorf("%s: %v", u, err)
++			continue
++		}
++		if time.Since(tm) > 120*time.Second || time.Since(tm) < -120*time.Second {
++			t.Errorf("%s: waktu melenceng terlalu jauh: %v", u, tm)
++		}
++	}
++}
