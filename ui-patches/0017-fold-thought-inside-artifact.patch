@@ -1,0 +1,37 @@
+--- a/ui/src/api/chat/a2aGrpcChatClient.ts
++++ b/ui/src/api/chat/a2aGrpcChatClient.ts
+@@ -319,6 +319,20 @@
+   );
+ }
+ 
++/** Folds adjacent same-kind text/thought entries (live-stream deltas) into one. */
++function foldAdjacentSameKind(parts: readonly ChatPart[]): ChatPart[] {
++  const out: ChatPart[] = [];
++  for (const p of parts) {
++    const last = out[out.length - 1];
++    if (last && (last.kind === "text" || last.kind === "thought") && last.kind === p.kind) {
++      out[out.length - 1] = { ...last, text: last.text + p.text };
++      continue;
++    }
++    out.push(p);
++  }
++  return out;
++}
++
+ type ControlFlowResult = "confirmation_required" | "rejected";
+ 
+ /**
+@@ -738,9 +752,12 @@
+             const textOnly = previous.every((part) => part.kind === "text") &&
+               parts.every((part) => part.kind === "text");
+             const combined = event.append ? [...previous, ...parts] : parts;
++            // Fold adjacent same-kind runs: each partial-frame arrives with only
++            // its own delta, so concatenating raw turns the Thinking section
++            // into N separate rubber chips instead of one growing block.
+             const updated: ChatPart[] = textOnly
+               ? [{ kind: "text", text: textOf(combined) }]
+-              : combined;
++              : foldAdjacentSameKind(combined);
+             artifacts.set(id, updated);
+             if (event.append && textOnly) {
+               yield { type: "delta", messageId: id, text: body };
