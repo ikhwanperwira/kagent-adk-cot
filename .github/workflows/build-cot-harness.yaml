@@ -48,8 +48,17 @@ jobs:
           file: src/go/Dockerfile
           platforms: linux/arm64
           push: true
-          tags: ${{ env.IMAGE }}:cot-7
+          tags: ${{ env.IMAGE }}:cot-8
           build-args: BUILD_PACKAGE=adk/cmd/main.go
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Test harness patches
+        run: |
+          cd src/go
+          go test ./adk/pkg/timeinject/ ./adk/pkg/models/
 
       - name: Emit digest for Harness pin
         run: |

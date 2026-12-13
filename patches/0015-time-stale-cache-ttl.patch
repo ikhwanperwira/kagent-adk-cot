@@ -1,0 +1,150 @@
+--- a/go/adk/pkg/timeinject/timeinject.go
++++ b/go/adk/pkg/timeinject/timeinject.go
+@@ -8,7 +8,15 @@
+ //   - "https://..."  → HTTP time API (works through HTTP(S)-only egress; the
+ //     kagent sandbox blocks UDP). Understands worldtimeapi.org JSON shapes.
+ //   - "ntp://host" or bare "host" (optionally host:port) → SNTP (RFC 5905).
+-// If every server fails, the stamp says so explicitly.
++//
++// Failure semantics: error text NEVER enters the prompt. If every server
++// fails but a reading was obtained before, the last one is advanced
++// monotonically (stale cache). Only when no reading exists at all (cold
++// start + all servers down) does the BeforeModel callback return an error,
++// surfacing in the UI instead of polluting the model context.
++//
++// KAGENT_TIME_CACHE_TTL (Go duration, default 1m) controls how long a fresh
++// reading is reused without re-fetching; "0" disables the cache window.
+ package timeinject
+ 
+ import (
+@@ -33,13 +41,15 @@
+ )
+ 
+ const (
+-	EnvServers = "KAGENT_TIME_NTP_SERVERS"
+-	EnvOffset  = "KAGENT_TIME_UTC_OFFSET" // "+07:00" or "+0700"
+-	EnvTZName  = "KAGENT_TIME_TZ_NAME"
+-
+-	defaultServers = "https://www.google.com,https://www.cloudflare.com,https://timeapi.io/api/Time/current/zone?timeZone=UTC,time.cloudflare.com"
+-	defaultOffset  = "+07:00"
+-	defaultTZName  = "Asia/Jakarta"
++	EnvServers  = "KAGENT_TIME_NTP_SERVERS"
++	EnvOffset   = "KAGENT_TIME_UTC_OFFSET" // "+07:00" or "+0700"
++	EnvTZName   = "KAGENT_TIME_TZ_NAME"
++	EnvCacheTTL = "KAGENT_TIME_CACHE_TTL" // Go duration, e.g. "5s"; "0" = always fetch
++
++	defaultServers  = "https://www.google.com,https://www.cloudflare.com,https://timeapi.io/api/Time/current/zone?timeZone=UTC,time.cloudflare.com"
++	defaultOffset   = "+07:00"
++	defaultTZName   = "Asia/Jakarta"
++	defaultCacheTTL = time.Minute
+ 
+ 	blockPfx = "Current Time: "
+ 
+@@ -47,7 +57,6 @@
+ 	ntpEpochDeltaSecs = 2208988800
+ 
+ 	perServerTimeout = 800 * time.Millisecond
+-	cacheTTL         = 5 * time.Second
+ )
+ 
+ type provider struct {
+@@ -56,6 +65,7 @@
+ 	isoOffset string // "+07:00"
+ 	tzName    string
+ 	perSrvT   time.Duration
++	ttl       time.Duration // fresh-cache reuse window; 0 = always fetch
+ 
+ 	mu        sync.Mutex
+ 	lastUTC   time.Time
+@@ -85,12 +95,17 @@
+ 	if tz == "" {
+ 		tz = defaultTZName
+ 	}
++	ttl := defaultCacheTTL
++	if d, ok := parseTTL(os.Getenv(EnvCacheTTL)); ok {
++		ttl = d
++	}
+ 	p := &provider{
+ 		servers:   strings.Split(servers, ","),
+ 		offsetS:   offSecs,
+ 		isoOffset: iso,
+ 		tzName:    tz,
+ 		perSrvT:   perServerTimeout,
++		ttl:       ttl,
+ 	}
+ 	if log == nil {
+ 		log = slog.Default()
+@@ -101,6 +116,20 @@
+ 	})
+ }
+ 
++// parseTTL parses a Go duration ("5s", "500ms", "0"). Returns ok=false for
++// empty/unparseable/negative values, so the caller keeps the default.
++func parseTTL(s string) (d time.Duration, ok bool) {
++	s = strings.TrimSpace(s)
++	if s == "" {
++		return 0, false
++	}
++	d, err := time.ParseDuration(s)
++	if err != nil || d < 0 {
++		return 0, false
++	}
++	return d, true
++}
++
+ func parseOffset(s string) (secs int, iso string, err error) {
+ 	sign := 1
+ 	rest := s
+@@ -124,10 +153,12 @@
+ }
+ 
+ // nowNTP returns current time sourced from NTP (never the local clock).
+-// Short reuse (<=cacheTTL) advances the last NTP reading monotonically.
++// Fresh reuse (within p.ttl) advances the last reading monotonically. When
++// every server fails, the stale last reading is advanced monotonically too —
++// callers only see an error when no reading has ever succeeded (cold start).
+ func (p *provider) nowNTP() (time.Time, string, error) {
+ 	p.mu.Lock()
+-	if p.lastValid && time.Since(p.lastAt) < cacheTTL {
++	if p.lastValid && p.ttl > 0 && time.Since(p.lastAt) < p.ttl {
+ 		t := p.lastUTC.Add(time.Since(p.lastAt))
+ 		p.mu.Unlock()
+ 		return t, "cached", nil
+@@ -155,6 +186,13 @@
+ 	if firstErr == nil {
+ 		firstErr = fmt.Errorf("no NTP servers configured")
+ 	}
++	p.mu.Lock()
++	if p.lastValid {
++		t := p.lastUTC.Add(time.Since(p.lastAt))
++		p.mu.Unlock()
++		return t, "stale", nil
++	}
++	p.mu.Unlock()
+ 	return time.Time{}, "", firstErr
+ }
+ 
+@@ -295,14 +333,15 @@
+ 	if req == nil || len(req.Contents) == 0 {
+ 		return nil, nil
+ 	}
+-	var block string
+-	if t, _, err := p.nowNTP(); err == nil {
+-		t = t.UTC().Add(time.Duration(p.offsetS) * time.Second)
+-		block = fmt.Sprintf("%s%s %s %s %s",
+-			blockPfx, t.Format("Monday"), t.Format("2006-Jan-02"), t.Format("15:04:05"), p.tzName)
+-	} else {
+-		block = fmt.Sprintf("%s%s;ntp-error: %v", blockPfx, p.tzName, err)
+-	}
++	t, _, err := p.nowNTP()
++	if err != nil {
++		// Cold start + every time authority down: abort the turn instead of
++		// injecting error text into the model's context.
++		return nil, fmt.Errorf("timeinject: %w", err)
++	}
++	t = t.UTC().Add(time.Duration(p.offsetS) * time.Second)
++	block := fmt.Sprintf("%s%s %s %s %s",
++		blockPfx, t.Format("Monday"), t.Format("2006-Jan-02"), t.Format("15:04:05"), p.tzName)
+ 
+ 	for i := len(req.Contents) - 1; i >= 0; i-- {
+ 		c := req.Contents[i]

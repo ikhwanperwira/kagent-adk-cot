@@ -1,0 +1,96 @@
+--- a/go/adk/pkg/timeinject/timeinject_test.go
++++ b/go/adk/pkg/timeinject/timeinject_test.go
+@@ -104,6 +104,64 @@
+ 	}
+ }
+ 
++// Wawancara Bang: gagal total + cache valid → stale monotonic, no error.
++func TestStaleCacheAdvancesMonotonicallyOnFailure(t *testing.T) {
++	p := &provider{servers: []string{"127.0.0.1:1"}, perSrvT: 200 * time.Millisecond, tzName: "Asia/Jakarta"}
++	p.lastUTC = time.Now().UTC().Add(-time.Hour)
++	p.lastAt = time.Now().Add(-time.Hour)
++	p.lastValid = true
++	// Force past-TTL so a (failing) fetch is attempted: ttl harus > 0.
++	p.ttl = time.Nanosecond
++	time.Sleep(2 * time.Millisecond)
++	tm, src, err := p.nowNTP()
++	if err != nil {
++		t.Fatalf("stale fallback should not error: %v", err)
++	}
++	if src != "stale" {
++		t.Fatalf("src=%q", src)
++	}
++	if d := time.Since(tm); d > time.Minute || d < -time.Minute {
++		t.Fatalf("stale time not monotonic-advanced to ~now: %v", tm)
++	}
++}
++
++// Cold start (belum pernah sukses) + semua server gagal → error dilempar,
++// TIDAK disuntik sebagai prompt. beforeModel mengembalikan error.
++func TestBeforeModelThrowsOnColdStartFailure(t *testing.T) {
++	p := &provider{servers: []string{"127.0.0.1:1"}, perSrvT: 200 * time.Millisecond, tzName: "Asia/Jakarta"}
++	req := &model.LLMRequest{Contents: []*genai.Content{
++		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "hi"}}},
++	}}
++	_, err := p.beforeModel(nil, req)
++	if err == nil {
++		t.Fatal("expected thrown error on cold-start time failure")
++	}
++	if got := req.Contents[0].Parts[0].Text; got != "hi" {
++		t.Fatalf("prompt must stay untouched on failure, got %q", got)
++	}
++}
++
++// Success → cached reuse inside ttl; success → provider recovers after failure.
++func TestNowNTPCacheWindowAndRecovery(t *testing.T) {
++	p := testProvider(t)
++	p.ttl = time.Hour // window besar supaya call kedua pasti "cached"
++	_, src1, err := p.nowNTP()
++	if err != nil || src1 == "cached" {
++		t.Fatalf("first fetch: src=%q err=%v", src1, err)
++	}
++	_, src2, err := p.nowNTP()
++	if err != nil || src2 != "cached" {
++		t.Fatalf("second fetch should hit cache: src=%q err=%v", src2, err)
++	}
++	// Server mati SETELAH ada cache → call berikutnya stale, bukan error.
++	p.servers = []string{"127.0.0.1:1"}
++	p.ttl = 0 // selalu coba fetch
++	_, src3, err := p.nowNTP()
++	if err != nil || src3 != "stale" {
++		t.Fatalf("post-failure should be stale: src=%q err=%v", src3, err)
++	}
++}
++
+ func TestQueryHTTPTimeWorldTimeAPIShape(t *testing.T) {
+ 	var gotUA string
+ 	srv := newFakeHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+@@ -165,6 +223,28 @@
+ 	}
+ }
+ 
++func TestParseTTL(t *testing.T) {
++	cases := map[string]struct {
++		want time.Duration
++		ok   bool
++	}{
++		"5s":    {5 * time.Second, true},
++		"1m":    {time.Minute, true},
++		"0":     {0, true},
++		"0s":    {0, true},
++		"500ms": {500 * time.Millisecond, true},
++		"":      {0, false},
++		"-5s":   {0, false},
++		"bs":    {0, false},
++	}
++	for in, c := range cases {
++		d, ok := parseTTL(in)
++		if ok != c.ok || d != c.want {
++			t.Errorf("parseTTL(%q) = %v,%v want %v,%v", in, d, ok, c.want, c.ok)
++		}
++	}
++}
++
+ func TestParseOffset(t *testing.T) {
+ 	for _, in := range []string{"+07:00", "+0700"} {
+ 		secs, iso, err := parseOffset(in)
