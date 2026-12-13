@@ -1,0 +1,48 @@
+--- a/ui/src/components/chat/ChatMessageItem.tsx
++++ b/ui/src/components/chat/ChatMessageItem.tsx
+@@ -1,5 +1,6 @@
+ import type { ComponentType } from "react";
+ import { Button, Tooltip, Typography } from "antd";
++import { useCallback, useState } from "react";
+ import { Bell } from "lucide-react";
+ import { useTheme } from "@emotion/react";
+ import { ExtensionSlot, useExtensionChatPartRenderers } from "@/appExtensions";
+@@ -157,9 +158,29 @@
+ /** The model's internal monologue: collapsible, muted, never glued to the answer. */
+ function ThoughtPart({ part }: ChatPartRendererProps<"thought">) {
+   const theme = useTheme();
++  const [expanded, setExpanded] = useState<boolean>(() => {
++    try {
++      const raw = window.localStorage.getItem(THINKING_EXPANDED_KEY);
++      // Default: expanded (true). Only an explicit saved "false" collapses.
++      return raw === null ? true : raw === "true";
++    } catch {
++      return true;
++    }
++  });
++  const onToggle = useCallback((e: React.SyntheticEvent<HTMLDetailsElement>) => {
++    const open = e.currentTarget.open;
++    setExpanded(open);
++    try {
++      window.localStorage.setItem(THINKING_EXPANDED_KEY, String(open));
++    } catch {
++      /* storage unavailable (private mode) — preference stays session-only */
++    }
++  }, []);
+   return (
+     <details
+       data-testid="chat-message-thought"
++      open={expanded}
++      onToggle={onToggle}
+       css={{
+         color: theme.color.textMuted,
+         fontSize: 12,
+@@ -175,6 +196,8 @@
+   );
+ }
+ 
++const THINKING_EXPANDED_KEY = "kagent.thinking.expanded";
++
+ /** The prose bubble: the user's words verbatim, the agent's reply as markdown. */
+ function TextPart({ part, role }: ChatPartRendererProps<"text">) {
+   const theme = useTheme();
