@@ -1,0 +1,117 @@
+--- a/go/adk/pkg/timeinject/timeinject.go
++++ b/go/adk/pkg/timeinject/timeinject.go
+@@ -4,17 +4,23 @@
+ //	Current Time: 2026-12-13T23:59:59+07:00 (Sun)
+ //	Timezone: Asia/Jakarta
+ //
+-// Time ALWAYS comes from an NTP server — never the local system clock. The
+-// server list is configurable via KAGENT_TIME_NTP_SERVERS (CSV; host or
+-// host:port). If every server fails, the block says so explicitly.
++// Time ALWAYS comes from a remote time authority — never the local system
++// clock. Transports per server entry in KAGENT_TIME_NTP_SERVERS (CSV):
++//   - "https://..."  → HTTP time API (works through HTTP(S)-only egress; the
++//     kagent sandbox blocks UDP). Understands worldtimeapi.org JSON shapes.
++//   - "ntp://host" or bare "host" (optionally host:port) → SNTP (RFC 5905).
++// If every server fails, the stamp says so explicitly.
+ package timeinject
+ 
+ import (
+ 	"context"
+ 	"encoding/binary"
++	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"log/slog"
+ 	"net"
++	"net/http"
+ 	"os"
+ 	"strings"
+ 	"sync"
+@@ -32,7 +38,7 @@
+ 	EnvOffset  = "KAGENT_TIME_UTC_OFFSET" // "+07:00" or "+0700"
+ 	EnvTZName  = "KAGENT_TIME_TZ_NAME"
+ 
+-	defaultServers = "time.cloudflare.com,ntp.ubuntu.com,pool.ntp.org"
++	defaultServers = "https://worldtimeapi.org/api/timezone/UTC,time.cloudflare.com,ntp.ubuntu.com,pool.ntp.org"
+ 	defaultOffset  = "+07:00"
+ 	defaultTZName  = "Asia/Jakarta"
+ 
+@@ -135,7 +141,7 @@
+ 		if s == "" {
+ 			continue
+ 		}
+-		t, err := queryNTP(context.Background(), s, p.perSrvT)
++		t, err := p.queryServer(context.Background(), s)
+ 		if err != nil {
+ 			if firstErr == nil {
+ 				firstErr = err
+@@ -185,6 +191,69 @@
+ 	return time.Unix(0, unixNanos).UTC(), nil
+ }
+ 
++// queryServer picks the transport for one configured entry.
++func (p *provider) queryServer(ctx context.Context, server string) (time.Time, error) {
++	switch {
++	case strings.HasPrefix(server, "https://"), strings.HasPrefix(server, "http://"):
++		return queryHTTPTime(ctx, server, p.perSrvT)
++	case strings.HasPrefix(server, "ntp://"):
++		return queryNTP(ctx, strings.TrimPrefix(server, "ntp://"), p.perSrvT)
++	default:
++		return queryNTP(ctx, server, p.perSrvT)
++	}
++}
++
++// queryHTTPTime asks an HTTP time API. Supported response shapes (more can be
++// added): worldtimeapi.org {unixtime, utc_datetime, utc_offset}.
++func queryHTTPTime(ctx context.Context, url string, timeout time.Duration) (time.Time, error) {
++	c := &http.Client{Timeout: timeout}
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++	if err != nil {
++		return time.Time{}, err
++	}
++	req.Header.Set("Accept", "application/json")
++	resp, err := c.Do(req)
++	if err != nil {
++		return time.Time{}, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return time.Time{}, fmt.Errorf("%s: http %d", url, resp.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
++	if err != nil {
++		return time.Time{}, err
++	}
++	var doc struct {
++		UnixTime    int64  `json:"unixtime"`
++		UTCDatetime string `json:"utc_datetime"`
++		Datetime    string `json:"dateTime"`
++		ServerNow   string `json:"date"`
++	}
++	if err := json.Unmarshal(body, &doc); err != nil {
++		return time.Time{}, fmt.Errorf("%s: bad json: %v", url, err)
++	}
++	switch {
++	case doc.UnixTime > 0:
++		return time.Unix(doc.UnixTime, 0).UTC(), nil
++	case doc.UTCDatetime != "":
++		// e.g. "2026-12-13T12:05:01.123456+00:00"
++		if t, err := time.Parse(time.RFC3339, doc.UTCDatetime); err == nil {
++			return t.UTC(), nil
++		}
++		// truncate fractional overflow beyond 6 digits tolerated by RFC3339Nano
++		if t, err := time.Parse("2006-01-02T15:04:05.999999999Z07:00", doc.UTCDatetime); err == nil {
++			return t.UTC(), nil
++		}
++		return time.Time{}, fmt.Errorf("%s: bad utc_datetime %q", url, doc.UTCDatetime)
++	case doc.Datetime != "":
++		if t, err := time.Parse(time.RFC3339, doc.Datetime); err == nil {
++			return t.UTC(), nil
++		}
++	}
++	return time.Time{}, fmt.Errorf("%s: no usable time field (unixtime/utc_datetime/dateTime)", url)
++}
++
+ // beforeModel prepends the runtime timestamp block to the latest user TEXT
+ // content. Tool-loop turns (trailing FunctionResponse content) are skipped,
+ // as is content already stamped earlier in this turn.

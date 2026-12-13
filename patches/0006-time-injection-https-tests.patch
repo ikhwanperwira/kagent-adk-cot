@@ -1,0 +1,63 @@
+--- a/go/adk/pkg/timeinject/timeinject_test.go
++++ b/go/adk/pkg/timeinject/timeinject_test.go
+@@ -3,7 +3,10 @@
+ import (
+ 	"context"
+ 	"encoding/binary"
++	"fmt"
+ 	"net"
++	"net/http"
++	"net/http/httptest"
+ 	"regexp"
+ 	"testing"
+ 	"time"
+@@ -100,6 +103,49 @@
+ 	}
+ }
+ 
++func TestQueryHTTPTimeWorldTimeAPIShape(t *testing.T) {
++	var gotUA string
++	srv := newFakeHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
++		gotUA = r.Header.Get("Accept")
++		w.Header().Set("Content-Type", "application/json")
++		fmt.Fprint(w, `{"unixtime":1765632000,"utc_offset":"+00:00"}`)
++	})
++	p := &provider{perSrvT: 2 * time.Second}
++	tm, err := p.queryServer(context.Background(), srv.URL)
++	if err != nil {
++		t.Fatalf("queryServer https: %v", err)
++	}
++	if tm.Unix() != 1765632000 {
++		t.Fatalf("unix=%v", tm)
++	}
++	if gotUA != "application/json" {
++		t.Fatalf("Accept=%q", gotUA)
++	}
++}
++
++func TestQueryHTTPTimeUTCDatetimeShape(t *testing.T) {
++	srv := newFakeHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "application/json")
++		fmt.Fprint(w, `{"utc_datetime":"2026-12-13T12:34:56.789012+00:00","unixtime":0}`)
++	})
++	p := &provider{perSrvT: 2 * time.Second}
++	tm, err := p.queryServer(context.Background(), srv.URL)
++	if err != nil {
++		t.Fatalf("queryServer https: %v", err)
++	}
++	y, mo, d := tm.UTC().Date()
++	if y != 2026 || mo != time.December || d != 13 || tm.Hour() != 12 {
++		t.Fatalf("date=%v", tm)
++	}
++}
++
++func newFakeHTTPServer(t *testing.T, fn http.HandlerFunc) *httptest.Server {
++	t.Helper()
++	srv := httptest.NewServer(fn)
++	t.Cleanup(srv.Close)
++	return srv
++}
++
+ func TestParseOffset(t *testing.T) {
+ 	for _, in := range []string{"+07:00", "+0700"} {
+ 		secs, iso, err := parseOffset(in)
