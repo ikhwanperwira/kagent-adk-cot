@@ -1,0 +1,33 @@
+--- a/ui/src/api/chat/thoughtRuns.ts
++++ b/ui/src/api/chat/thoughtRuns.ts
+@@ -6,7 +6,9 @@
+  * A streaming reasoning summary can arrive as dozens of standalone
+  * thought-only messages (one delta per frame). Folding runs of adjacent ones
+  * into a single block keeps the Thinking section a single collapsible unit
+- * rather than spamming one chip per delta.
++ * rather than spamming one chip per delta. Adjacency is enough — adjacent
++ * thought-only frames of the same role are slices of one monologue; stream
++ * frames do not consistently carry a stable taskId.
+  */
+ export function isThoughtOnly(message: ChatMessage): boolean {
+   return message.parts.length > 0 && message.parts.every((p) => p.kind === "thought");
+@@ -30,7 +32,7 @@
+   const out: ChatMessage[] = [];
+   for (const m of messages) {
+     const prev = out[out.length - 1];
+-    if (prev && isThoughtOnly(prev) && isThoughtOnly(m) && prev.role === m.role && prev.taskId === m.taskId) {
++    if (prev && isThoughtOnly(prev) && isThoughtOnly(m) && prev.role === m.role) {
+       out[out.length - 1] = mergeThoughtMessage(prev, m);
+       continue;
+     }
+--- a/ui/src/api/hooks/useChat.ts
++++ b/ui/src/api/hooks/useChat.ts
+@@ -667,7 +667,7 @@
+     // Streamed monologue deltas arrive as standalone thought-only messages:
+     // fold the run, or every delta paints its own block.
+     const prev = messages[messages.length - 1];
+-    if (prev && isThoughtOnly(prev) && isThoughtOnly(next) && prev.role === next.role && prev.taskId === next.taskId) {
++    if (prev && isThoughtOnly(prev) && isThoughtOnly(next) && prev.role === next.role) {
+       return [...messages.slice(0, -1), mergeThoughtMessage(prev, next)];
+     }
+     return [...messages, next];

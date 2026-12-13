@@ -1,0 +1,36 @@
+--- a/go/adk/pkg/models/openai_responses_test.go
++++ b/go/adk/pkg/models/openai_responses_test.go
+@@ -240,7 +240,7 @@
+ 		Logger: slog.New(slog.DiscardHandler),
+ 	}
+ 
+-	var answer []string
++	var thought, answer []string
+ 	var final *model.LLMResponse
+ 	for resp, err := range m.GenerateContent(context.Background(), &model.LLMRequest{
+ 		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "17x23"}}}},
+@@ -250,17 +250,21 @@
+ 		}
+ 		if resp.Partial {
+ 			if resp.Content.Parts[0].Thought {
+-				t.Fatalf("partial thought must NOT be streamed (bubble-spam protection)")
++				thought = append(thought, resp.Content.Parts[0].Text)
++			} else {
++				answer = append(answer, resp.Content.Parts[0].Text)
+ 			}
+-			answer = append(answer, resp.Content.Parts[0].Text)
+ 		} else {
+ 			final = resp
+ 		}
+ 	}
++	if strings.Join(thought, "") != "think-ing" {
++		t.Fatalf("thought partials = %#v", thought)
++	}
+ 	if strings.Join(answer, "") != "391" {
+ 		t.Fatalf("answer partials = %#v", answer)
+ 	}
+-	// Thought dirangkai SEKALI di final: satu blok utuh, bukan per-token.
++	// Thought dirangkai SEKALI di final: satu blok utuh meski partial-nya live.
+ 	if final == nil || len(final.Content.Parts) != 2 || !final.Content.Parts[0].Thought || final.Content.Parts[0].Text != "think-ing" || final.Content.Parts[1].Text != "391" {
+ 		t.Fatalf("final = %#v", final.Content)
+ 	}

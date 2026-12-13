@@ -48,7 +48,7 @@ jobs:
           file: src/go/Dockerfile
           platforms: linux/arm64
           push: true
-          tags: ${{ env.IMAGE }}:cot-6
+          tags: ${{ env.IMAGE }}:cot-7
           build-args: BUILD_PACKAGE=adk/cmd/main.go
 
       - name: Emit digest for Harness pin
