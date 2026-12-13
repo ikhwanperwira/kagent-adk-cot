@@ -1,0 +1,61 @@
+--- a/ui/src/components/chat/ChatMessageItem.tsx
++++ b/ui/src/components/chat/ChatMessageItem.tsx
+@@ -5,6 +5,7 @@
+ import { ExtensionSlot, useExtensionChatPartRenderers } from "@/appExtensions";
+ import type { ChatPartRendererProps, ExtensionChatPartRenderers } from "@/appExtensions";
+ import type { ChatMessage } from "@/api";
++import { formatMessageTime } from "./messageTime";
+ import { ToolCallCard } from "./ToolCallCard";
+ import { StructuredOutputCard } from "./StructuredOutputCard";
+ import { MarkdownMessage } from "./MarkdownMessage";
+@@ -72,6 +73,14 @@
+         <Text css={{ color: "inherit", fontSize: "inherit" }}>
+           {isUser ? "You" : "Agent"}
+         </Text>
++        {message.createdAt ? (
++          <Text
++            data-testid="chat-message-time"
++            css={{ color: "inherit", fontSize: "inherit", opacity: 0.8 }}
++          >
++            {formatMessageTime(message.createdAt)}
++          </Text>
++        ) : null}
+         {onManagePush ? (
+           <Tooltip title="Task notifications">
+             <Button
+@@ -145,6 +154,27 @@
+   );
+ }
+ 
++/** The model's internal monologue: collapsible, muted, never glued to the answer. */
++function ThoughtPart({ part }: ChatPartRendererProps<"thought">) {
++  const theme = useTheme();
++  return (
++    <details
++      data-testid="chat-message-thought"
++      css={{
++        color: theme.color.textMuted,
++        fontSize: 12,
++        borderLeft: `1px solid ${theme.color.border}`,
++        paddingLeft: theme.space(3),
++      }}
++    >
++      <summary css={{ cursor: "pointer", userSelect: "none", fontWeight: 500 }}>
++        Thinking
++      </summary>
++      <div css={{ whiteSpace: "pre-wrap", marginTop: theme.space(1) }}>{part.text}</div>
++    </details>
++  );
++}
++
+ /** The prose bubble: the user's words verbatim, the agent's reply as markdown. */
+ function TextPart({ part, role }: ChatPartRendererProps<"text">) {
+   const theme = useTheme();
+@@ -181,6 +211,7 @@
+ /** What renders each part when no extension replaces it. */
+ const CORE_PART_RENDERERS: Required<ExtensionChatPartRenderers> = {
+   text: TextPart,
++  thought: ThoughtPart,
+   file: FilePart,
+   tool_call: ToolCallCard,
+   tool_result: ToolCallCard,

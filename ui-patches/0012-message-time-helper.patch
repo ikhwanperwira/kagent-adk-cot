@@ -1,0 +1,46 @@
+--- /dev/null
++++ a/ui/src/components/chat/messageTime.ts
+@@ -0,0 +1,27 @@
++/**
++ * Stempel waktu di atas bubble — sumber: createdAt pesan (metadata A2A),
++ * netral terhadap harness/model. Zona selalu Asia/Jakarta (UTC+07:00),
++ * apa pun zona browser pengguna.
++ */
++const ZONE_NAME = "Asia/Jakarta";
++const OFFSET_MIN = 7 * 60; // UTC+07:00
++const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
++const MONTHS = [
++  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
++  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
++];
++
++const pad = (n: number) => String(n).padStart(2, "0");
++
++export function formatMessageTime(iso: string): string {
++  const t = new Date(iso);
++  if (Number.isNaN(t.getTime())) return "";
++  // Dari UTC geser ke +07:00, tanpa tergantung zona browser.
++  const shifted = new Date(t.getTime());
++  shifted.setMinutes(t.getMinutes() + t.getTimezoneOffset() + OFFSET_MIN);
++  return (
++    `${ZONE_NAME};${DAYS[shifted.getDay()]};` +
++    `${shifted.getFullYear()}-${MONTHS[shifted.getMonth()]}-${pad(shifted.getDate())}` +
++    `T${pad(shifted.getHours())}:${pad(shifted.getMinutes())}:${pad(shifted.getSeconds())}+07:00`
++  );
++}
+--- /dev/null
++++ a/ui/src/components/chat/messageTime.test.ts
+@@ -0,0 +1,13 @@
++import { formatMessageTime } from "./messageTime";
++
++describe("formatMessageTime", () => {
++  it("renders Asia/Jakarta stamp regardless of date given", () => {
++    expect(formatMessageTime("2026-12-13T12:42:01Z")).toBe(
++      "Asia/Jakarta;Sun;2026-Dec-13T19:42:01+07:00",
++    );
++  });
++  it("is invalid-date safe", () => {
++    expect(formatMessageTime("tidak tanggal")).toBe("");
++    expect(formatMessageTime("")).toBe("");
++  });
++});

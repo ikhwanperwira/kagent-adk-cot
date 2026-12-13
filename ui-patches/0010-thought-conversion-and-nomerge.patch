@@ -1,0 +1,23 @@
+--- a/ui/src/api/chat/a2aGrpcChatClient.ts
++++ b/ui/src/api/chat/a2aGrpcChatClient.ts
+@@ -209,6 +209,10 @@
+ function toPart(part: A2APart): ChatPart | undefined {
+   const content = part.content;
+   if (content.case === "text") {
++    const metadata = part.metadata as Record<string, unknown> | undefined;
++    if (metadata?.[A2A_METADATA.thought] === true) {
++      return { kind: "thought", text: content.value };
++    }
+     return { kind: "text", text: content.value };
+   }
+   if (content.case === "data") {
+@@ -299,7 +303,8 @@
+     if (part === undefined) continue;
+ 
+     const previous = result.at(-1);
+-    if (part.kind === "text" && previous?.kind === "text") {
++    // Merge only same-kind text series: a thought may never glue onto the answer.
++    if ((part.kind === "text" || part.kind === "thought") && previous?.kind === part.kind) {
+       previous.text += part.text;
+       continue;
+     }
