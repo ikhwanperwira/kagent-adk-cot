@@ -1,0 +1,13 @@
+--- a/go/adk/pkg/timeinject/timeinject.go
++++ b/go/adk/pkg/timeinject/timeinject.go
+@@ -298,8 +298,8 @@
+ 	var block string
+ 	if t, _, err := p.nowNTP(); err == nil {
+ 		t = t.UTC().Add(time.Duration(p.offsetS) * time.Second)
+-		block = fmt.Sprintf("%s%s;%s;%s",
+-			blockPfx, p.tzName, t.Format("Mon"), rfcOffset(t, p.isoOffset))
++		block = fmt.Sprintf("%s%s %s %s %s",
++			blockPfx, t.Format("Monday"), t.Format("2006-Jan-02"), t.Format("15:04:05"), p.tzName)
+ 	} else {
+ 		block = fmt.Sprintf("%s%s;ntp-error: %v", blockPfx, p.tzName, err)
+ 	}

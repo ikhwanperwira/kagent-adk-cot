@@ -1,0 +1,29 @@
+--- a/go/adk/pkg/timeinject/timeinject_test.go
++++ b/go/adk/pkg/timeinject/timeinject_test.go
+@@ -49,7 +49,7 @@
+ 	return &provider{servers: []string{addr}, offsetS: offSecs, isoOffset: iso, tzName: "Asia/Jakarta", perSrvT: 500 * time.Millisecond}
+ }
+ 
+-var blockRE = regexp.MustCompile(`^Current Time: Asia/Jakarta;(Mon|Tue|Wed|Thu|Fri|Sat|Sun);\d{4}-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2}T\d{2}:\d{2}:\d{2}\+07:00\n`)
++var blockRE = regexp.MustCompile(`^Current Time: (Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday) \d{4}-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} Asia/Jakarta\n`)
+ 
+ func TestBeforeModelStampsLatestUserText(t *testing.T) {
+ 	p := testProvider(t)
+@@ -70,7 +70,7 @@
+ 
+ func TestBeforeModelIdempotent(t *testing.T) {
+ 	p := testProvider(t)
+-	orig := "Current Time: Asia/Jakarta;Wed;2026-Dec-09T00:00:00+07:00\nolder"
++	orig := "Current Time: Wednesday 2026-Dec-09 00:00:00 Asia/Jakarta\nolder"
+ 	req := &model.LLMRequest{Contents: []*genai.Content{
+ 		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: orig}}},
+ 	}}
+@@ -84,7 +84,7 @@
+ 
+ func TestBeforeModelSkipsToolResponseTurn(t *testing.T) {
+ 	p := testProvider(t)
+-	stamped := "Current Time: Asia/Jakarta;Wed;2026-Dec-09T00:00:00+07:00\nq"
++	stamped := "Current Time: Wednesday 2026-Dec-09 00:00:00 Asia/Jakarta\nq"
+ 	req := &model.LLMRequest{Contents: []*genai.Content{
+ 		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: stamped}}},
+ 		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: "t", Response: map[string]any{}}}}},

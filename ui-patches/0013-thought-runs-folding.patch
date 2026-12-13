@@ -1,0 +1,88 @@
+--- /dev/null
++++ a/ui/src/api/chat/thoughtRuns.ts
+@@ -0,0 +1,40 @@
++import type { ChatMessage } from "./types";
++
++/**
++ * Internal-monologue folding.
++ *
++ * A streaming reasoning summary can arrive as dozens of standalone
++ * thought-only messages (one delta per frame). Folding runs of adjacent ones
++ * into a single block keeps the Thinking section a single collapsible unit
++ * rather than spamming one chip per delta.
++ */
++export function isThoughtOnly(message: ChatMessage): boolean {
++  return message.parts.length > 0 && message.parts.every((p) => p.kind === "thought");
++}
++
++export function mergeThoughtMessage(prev: ChatMessage, next: ChatMessage): ChatMessage {
++  const parts = prev.parts.slice();
++  for (const part of next.parts) {
++    const last = parts[parts.length - 1];
++    if (last && last.kind === "thought" && part.kind === "thought") {
++      parts[parts.length - 1] = { ...last, text: last.text + part.text };
++    } else {
++      parts.push(part);
++    }
++  }
++  return { ...prev, parts, createdAt: next.createdAt || prev.createdAt };
++}
++
++/** Folds adjacent thought-only messages (same role + turn) into one message. */
++export function foldThoughtRuns(messages: readonly ChatMessage[]): ChatMessage[] {
++  const out: ChatMessage[] = [];
++  for (const m of messages) {
++    const prev = out[out.length - 1];
++    if (prev && isThoughtOnly(prev) && isThoughtOnly(m) && prev.role === m.role && prev.taskId === m.taskId) {
++      out[out.length - 1] = mergeThoughtMessage(prev, m);
++      continue;
++    }
++    out.push(m);
++  }
++  return out;
++}
+--- a/ui/src/api/hooks/useChat.ts
++++ b/ui/src/api/hooks/useChat.ts
+@@ -43,6 +43,7 @@
+ import { runtimeConfig } from "../runtimeConfig";
+ import { randomId } from "../randomId";
+ import { conversationKey } from "../chat/types";
++import { isThoughtOnly, mergeThoughtMessage } from "../chat/thoughtRuns";
+ import { LinkFile, mediaTypeOf } from "../chat/attachments";
+ import {
+   IDLE_TURN,
+@@ -662,7 +663,15 @@
+ /** Adds a message, or replaces one already delivered under the same id. */
+ function upsert(messages: ChatMessage[], next: ChatMessage): ChatMessage[] {
+   const index = messages.findIndex((message) => message.id === next.id);
+-  if (index === -1) return [...messages, next];
++  if (index === -1) {
++    // Streamed monologue deltas arrive as standalone thought-only messages:
++    // fold the run, or every delta paints its own block.
++    const prev = messages[messages.length - 1];
++    if (prev && isThoughtOnly(prev) && isThoughtOnly(next) && prev.role === next.role && prev.taskId === next.taskId) {
++      return [...messages.slice(0, -1), mergeThoughtMessage(prev, next)];
++    }
++    return [...messages, next];
++  }
+   const copy = messages.slice();
+   copy[index] = next;
+   return copy;
+--- a/ui/src/api/chat/a2aGrpcChatClient.ts
++++ b/ui/src/api/chat/a2aGrpcChatClient.ts
+@@ -72,6 +72,7 @@
+ import { fileNameFromUrl, isHttpUrl, LinkFile, mediaTypeOf } from "./attachments";
+ import { agentInstanceShareToken } from "../shareToken";
+ import { interleaveTaskMessages } from "./transcriptOrder";
++import { foldThoughtRuns } from "./thoughtRuns";
+ import { serviceClient } from "../transport";
+ import type {
+   ChatClient,
+@@ -1023,6 +1024,7 @@
+   } else {
+     ordered = interleaveTaskMessages(opening, answers, agent);
+   }
++  ordered = foldThoughtRuns(ordered);
+ 
+   const rejectedTools = new Set<string>();
+   for (const message of ordered) {
