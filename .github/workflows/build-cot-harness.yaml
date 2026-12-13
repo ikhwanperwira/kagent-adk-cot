@@ -1,0 +1,52 @@
+name: build cot harness
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/ikhwanperwira/golang-adk
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Fetch upstream kagent v1.0.2
+        run: |
+          curl -sSL -o kagent.tgz https://github.com/kagent-dev/kagent/archive/refs/tags/v1.0.2.tar.gz
+          tar xzf kagent.tgz
+          mv kagent-1.0.2 src
+
+      - name: Apply CoT visibility patches
+        run: |
+          patch -p1 --batch -d src < "$GITHUB_WORKSPACE/patches/0001-openai-responses-reasoning-summary.patch"
+          patch -p1 --batch -d src < "$GITHUB_WORKSPACE/patches/0002-openai-responses-reasoning-summary-tests.patch"
+          grep -n "ResponseReasoningItem\|aggregatedThought\|Reasoning.Summary" src/go/adk/pkg/models/openai_responses.go | head
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ikhwanperwira
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push golang-adk:cot-1
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: src/go
+          file: src/go/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:cot-1
+          build-args: BUILD_PACKAGE=adk/cmd/main.go
+
+      - name: Emit digest for Harness pin
+        run: |
+          echo "image digest → ${{ steps.build.outputs.digest }}" >> $GITHUB_STEP_SUMMARY
+          echo "${{ env.IMAGE }}@${{ steps.build.outputs.digest }}"

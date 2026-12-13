@@ -1,0 +1,70 @@
+--- a/go/adk/pkg/models/openai_responses.go
++++ b/go/adk/pkg/models/openai_responses.go
+@@ -88,6 +88,12 @@
+ 		params.Reasoning = shared.ReasoningParam{
+ 			Effort: shared.ReasoningEffort(*cfg.ReasoningEffort),
+ 		}
++		// Ask the provider to emit the model's internal monologue as reasoning
++		// summary items (reasoning_item / reasoning_summary stream events), so
++		// the harness can surface it as Thought parts instead of only counters.
++		if *cfg.ReasoningEffort != "" && *cfg.ReasoningEffort != "none" {
++			params.Reasoning.Summary = shared.ReasoningSummary("auto")
++		}
+ 	}
+ }
+ 
+@@ -327,6 +333,7 @@
+ 	defer stream.Close()
+ 
+ 	var aggregatedText strings.Builder
++	var aggregatedThought strings.Builder
+ 	toolCalls := make(map[string]*genai.Part) // call_id -> part
+ 	var toolCallOrder []string
+ 	var usage *genai.GenerateContentResponseUsageMetadata
+@@ -335,6 +342,21 @@
+ 	for stream.Next() {
+ 		event := stream.Current()
+ 		switch v := event.AsAny().(type) {
++		case responses.ResponseReasoningSummaryTextDeltaEvent:
++			if v.Delta == "" {
++				continue
++			}
++			aggregatedThought.WriteString(v.Delta)
++			if !yield(&model.LLMResponse{
++				Partial:      true,
++				TurnComplete: false,
++				Content: &genai.Content{
++					Role:  string(genai.RoleModel),
++					Parts: []*genai.Part{{Text: v.Delta, Thought: true}},
++				},
++			}, nil) {
++				return
++			}
+ 		case responses.ResponseTextDeltaEvent:
+ 			if v.Delta == "" {
+ 				continue
+@@ -382,7 +404,10 @@
+ 		return
+ 	}
+ 
+-	finalParts := make([]*genai.Part, 0, 1+len(toolCallOrder))
++	finalParts := make([]*genai.Part, 0, 2+len(toolCallOrder))
++	if thought := aggregatedThought.String(); thought != "" {
++		finalParts = append(finalParts, &genai.Part{Text: thought, Thought: true})
++	}
+ 	if text := aggregatedText.String(); text != "" {
+ 		finalParts = append(finalParts, &genai.Part{Text: text})
+ 	}
+@@ -404,6 +429,12 @@
+ 	parts := make([]*genai.Part, 0, len(resp.Output))
+ 	for _, item := range resp.Output {
+ 		switch v := item.AsAny().(type) {
++		case responses.ResponseReasoningItem:
++			for _, s := range v.Summary {
++				if s.Text != "" {
++					parts = append(parts, &genai.Part{Text: s.Text, Thought: true})
++				}
++			}
+ 		case responses.ResponseOutputMessage:
+ 			for _, c := range v.Content {
+ 				if ot, ok := c.AsAny().(responses.ResponseOutputText); ok && ot.Text != "" {

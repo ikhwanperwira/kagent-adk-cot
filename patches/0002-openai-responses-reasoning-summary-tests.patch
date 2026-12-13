@@ -1,0 +1,112 @@
+--- a/go/adk/pkg/models/openai_responses_test.go
++++ b/go/adk/pkg/models/openai_responses_test.go
+@@ -166,6 +166,109 @@
+ 	}
+ }
+ 
++func TestResponseToLLMResponseReasoningItem(t *testing.T) {
++	raw := []byte(`{
++		"id":"resp_1",
++		"object":"response",
++		"created_at":1,
++		"status":"completed",
++		"model":"kimi-k3",
++		"output":[
++			{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"17 x 23 = 17 x 20 + 17 x 3"}]},
++			{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"391","annotations":[]}]}
++		],
++		"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"output_tokens_details":{"reasoning_tokens":41}}
++	}`)
++	var resp responses.Response
++	if err := json.Unmarshal(raw, &resp); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	out := responseToLLMResponse(&resp)
++	if out.Content == nil || len(out.Content.Parts) != 2 {
++		t.Fatalf("parts = %#v", out.Content)
++	}
++	if !out.Content.Parts[0].Thought || out.Content.Parts[0].Text != "17 x 23 = 17 x 20 + 17 x 3" {
++		t.Fatalf("thought part = %#v", out.Content.Parts[0])
++	}
++	if out.Content.Parts[1].Text != "391" || out.Content.Parts[1].Thought {
++		t.Fatalf("answer part = %#v", out.Content.Parts[1])
++	}
++}
++
++func TestApplyOpenAIResponsesConfigReasoningSummary(t *testing.T) {
++	high := "high"
++	var p responses.ResponseNewParams
++	cfg := &OpenAIConfig{ReasoningEffort: &high}
++	applyOpenAIResponsesConfig(&p, cfg)
++	if p.Reasoning.Summary != "auto" {
++		t.Fatalf("summary = %q, want auto", p.Reasoning.Summary)
++	}
++	none := "none"
++	var p2 responses.ResponseNewParams
++	applyOpenAIResponsesConfig(&p2, &OpenAIConfig{ReasoningEffort: &none})
++	if p2.Reasoning.Summary != "" {
++		t.Fatalf("summary = %q, want empty for effort none", p2.Reasoning.Summary)
++	}
++}
++
++func TestOpenAIModel_GenerateContent_ResponsesStreamingReasoningSummary(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		flusher, _ := w.(http.Flusher)
++		write := func(payload string) {
++			_, _ = io.WriteString(w, "data: "+payload+"\n\n")
++			if flusher != nil {
++				flusher.Flush()
++			}
++		}
++		write(`{"type":"response.reasoning_summary_text.delta","content_index":0,"delta":"think-","item_id":"rs_1","output_index":0,"sequence_number":1,"summary_index":0}`)
++		write(`{"type":"response.reasoning_summary_text.delta","content_index":0,"delta":"ing","item_id":"rs_1","output_index":0,"sequence_number":2,"summary_index":0}`)
++		write(`{"type":"response.output_text.delta","content_index":0,"delta":"391","item_id":"msg_1","output_index":0,"sequence_number":3,"logprobs":[]}`)
++		write(`{"type":"response.completed","sequence_number":4,"response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"kimi-k3","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3,"output_tokens_details":{"reasoning_tokens":17}}}}`)
++		_, _ = io.WriteString(w, "data: [DONE]\n\n")
++	}))
++	defer srv.Close()
++
++	client := openai.NewClient(
++		option.WithAPIKey("test"),
++		option.WithBaseURL(srv.URL),
++		option.WithHTTPClient(srv.Client()),
++	)
++	m := &OpenAIModel{
++		Config: &OpenAIConfig{Model: "kimi-k3", APIFormat: OpenAIAPIFormatResponses},
++		Client: client,
++		Logger: slog.New(slog.DiscardHandler),
++	}
++
++	var thought, answer []string
++	var final *model.LLMResponse
++	for resp, err := range m.GenerateContent(context.Background(), &model.LLMRequest{
++		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "17x23"}}}},
++	}, true) {
++		if err != nil {
++			t.Fatalf("GenerateContent error: %v", err)
++		}
++		if resp.Partial {
++			if resp.Content.Parts[0].Thought {
++				thought = append(thought, resp.Content.Parts[0].Text)
++			} else {
++				answer = append(answer, resp.Content.Parts[0].Text)
++			}
++		} else {
++			final = resp
++		}
++	}
++	if strings.Join(thought, "") != "think-ing" {
++		t.Fatalf("thought partials = %#v", thought)
++	}
++	if strings.Join(answer, "") != "391" {
++		t.Fatalf("answer partials = %#v", answer)
++	}
++	if final == nil || len(final.Content.Parts) != 2 || !final.Content.Parts[0].Thought || final.Content.Parts[0].Text != "think-ing" || final.Content.Parts[1].Text != "391" {
++		t.Fatalf("final = %#v", final.Content)
++	}
++}
++
+ func TestOpenAIModel_GenerateContent_Responses(t *testing.T) {
+ 	var gotPath string
+ 	var gotBody map[string]any
