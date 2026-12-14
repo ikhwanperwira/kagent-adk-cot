@@ -1,9 +1,10 @@
 --- a/go/adk/pkg/ctxdump/ctxdump_test.go
 +++ b/go/adk/pkg/ctxdump/ctxdump_test.go
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,135 @@
 +package ctxdump
 +
 +import (
++	"encoding/json"
 +	"strings"
 +	"testing"
 +
@@ -11,7 +12,7 @@
 +	"google.golang.org/genai"
 +)
 +
-+func TestRenderIncludesSystemInstructionAndContents(t *testing.T) {
++func TestRenderIsRawRequestJSON(t *testing.T) {
 +	temp := float32(0.2)
 +	req := &model.LLMRequest{
 +		Model: "kimi-k3",
@@ -19,9 +20,10 @@
 +			genai.NewContentFromText("first question", genai.RoleUser),
 +			genai.NewContentFromText("first answer", genai.RoleModel),
 +			{
-+				Role: genai.RoleUser,
++				Role: genai.RoleModel,
 +				Parts: []*genai.Part{
-+					{FunctionResponse: &genai.FunctionResponse{Name: "get_session", Response: map[string]any{"id": "abc"}}},
++					{Text: "reasoning…", Thought: true},
++					{FunctionCall: &genai.FunctionCall{Name: "list_tasks", Args: map[string]any{"page": 1}}},
 +				},
 +			},
 +		},
@@ -32,33 +34,44 @@
 +	}
 +
 +	out := render(req)
++
++	// Valid JSON, shaped exactly like the request the model client receives.
++	var decoded map[string]any
++	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
++		t.Fatalf("render() must be valid JSON: %v", err)
++	}
++	for _, key := range []string{"model", "contents", "config"} {
++		if _, ok := decoded[key]; !ok {
++			t.Errorf("render() missing key %q", key)
++		}
++	}
++
++	// Request contents survive verbatim, in request order.
 +	for _, want := range []string{
-+		"KAGENT RAW CONTEXT WINDOW DUMP",
-+		"model: kimi-k3",
-+		"contents: 3",
-+		"===== SYSTEM INSTRUCTION =====",
++		"kimi-k3",
 +		"you are an agent",
-+		"===== CONTENTS =====",
-+		"role=user",
-+		"role=model",
 +		"first question",
 +		"first answer",
-+		"[function_response] get_session",
-+		`"id": "abc"`,
-+		"(temperature: 0.2)",
++		"reasoning…",
++		"list_tasks",
++		"systemInstruction",
 +	} {
 +		if !strings.Contains(out, want) {
 +			t.Errorf("render() missing %q", want)
 +		}
 +	}
-+	// Order: system instruction before contents, contents in order.
-+	si := strings.Index(out, "SYSTEM INSTRUCTION")
-+	ci := strings.Index(out, "===== CONTENTS =====")
-+	if si < 0 || ci < 0 || si > ci {
-+		t.Errorf("system instruction must render before contents")
-+	}
 +	if strings.Index(out, "first question") > strings.Index(out, "first answer") {
 +		t.Errorf("contents must render in request order")
++	}
++
++	// Zero decoration: none of the old viewer chrome may appear.
++	for _, banned := range []string{
++		"KAGENT RAW CONTEXT", "SYSTEM INSTRUCTION =====", "CONTENTS =====",
++		"[function_call]", "[thought]", "-----", "captured:",
++	} {
++		if strings.Contains(out, banned) {
++			t.Errorf("render() must contain no decoration, found %q", banned)
++		}
 +	}
 +}
 +
@@ -78,14 +91,10 @@
 +	}
 +}
 +
-+func TestEnabledGating(t *testing.T) {
++func TestEnabledDefaultsOn(t *testing.T) {
 +	t.Setenv("KAGENT_CONTEXT_DUMP", "")
-+	if enabled() {
-+		t.Error("unset must be off")
-+	}
-+	t.Setenv("KAGENT_CONTEXT_DUMP", "0")
-+	if enabled() {
-+		t.Error("0 must be off")
++	if !enabled() {
++		t.Error("unset must default on")
 +	}
 +	t.Setenv("KAGENT_CONTEXT_DUMP", "1")
 +	if !enabled() {
@@ -97,45 +106,33 @@
 +	}
 +}
 +
-+func TestNewFromEnvOffReturnsNil(t *testing.T) {
-+	t.Setenv("KAGENT_CONTEXT_DUMP", "")
++func TestEnabledOptOut(t *testing.T) {
++	for _, v := range []string{"0", "off", "false", "no"} {
++		t.Setenv("KAGENT_CONTEXT_DUMP", v)
++		if enabled() {
++			t.Errorf("%q must opt out", v)
++		}
++	}
++}
++
++func TestNewFromEnvOptOutReturnsNil(t *testing.T) {
++	t.Setenv("KAGENT_CONTEXT_DUMP", "0")
 +	p, err := NewFromEnv(nil)
 +	if err != nil {
 +		t.Fatalf("NewFromEnv: %v", err)
 +	}
 +	if p != nil {
-+		t.Fatal("disabled must return a nil plugin")
++		t.Fatal("opt-out must return a nil plugin")
 +	}
 +}
 +
-+func TestNewFromEnvOnReturnsPlugin(t *testing.T) {
-+	t.Setenv("KAGENT_CONTEXT_DUMP", "1")
++func TestNewFromEnvDefaultReturnsPlugin(t *testing.T) {
++	t.Setenv("KAGENT_CONTEXT_DUMP", "")
 +	p, err := NewFromEnv(nil)
 +	if err != nil {
 +		t.Fatalf("NewFromEnv: %v", err)
 +	}
 +	if p == nil {
-+		t.Fatal("enabled must return a plugin")
-+	}
-+}
-+
-+func TestRenderThoughtAndToolMarkers(t *testing.T) {
-+	req := &model.LLMRequest{
-+		Model: "m",
-+		Contents: []*genai.Content{
-+			{
-+				Role: genai.RoleModel,
-+				Parts: []*genai.Part{
-+					{Text: "reasoning…", Thought: true},
-+					{FunctionCall: &genai.FunctionCall{Name: "list_tasks", Args: map[string]any{"page": 1}}},
-+				},
-+			},
-+		},
-+	}
-+	out := render(req)
-+	for _, want := range []string{"[thought]", "reasoning…", "[function_call] list_tasks", `"page": 1`} {
-+		if !strings.Contains(out, want) {
-+			t.Errorf("render() missing %q", want)
-+		}
++		t.Fatal("default must return a plugin")
 +	}
 +}

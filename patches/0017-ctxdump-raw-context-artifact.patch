@@ -1,6 +1,6 @@
 --- a/go/adk/pkg/ctxdump/ctxdump.go
 +++ b/go/adk/pkg/ctxdump/ctxdump.go
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,149 @@
 +// Package ctxdump renders the exact model-facing request of every LLM call
 +// (system instruction + contents, after every other callback has run) into a
 +// plain-text dump, so a conversation can export literally what the model is
@@ -79,16 +79,22 @@
 +	s.last = nil
 +}
 +
-+// enabled reports whether dumping is configured on.
++// enabled reports whether dumping is on. It defaults ON and is disabled only
++// by an explicit opt-out (KAGENT_CONTEXT_DUMP=0/off/false), because the one
++// thing worse than a debug artifact nobody asked for is a debug artifact
++// nobody got because they never learned the switch existed.
 +func enabled() bool {
 +	v := strings.ToLower(strings.TrimSpace(os.Getenv("KAGENT_CONTEXT_DUMP")))
-+	return v == "1" || v == "true" || v == "yes" || v == "on"
++	return v != "0" && v != "off" && v != "false" && v != "no"
 +}
 +
-+// NewFromEnv builds the plugin when KAGENT_CONTEXT_DUMP is truthy, and
-+// returns (nil, nil) otherwise so the runner can skip registration.
++// NewFromEnv builds the plugin. Dumping is on by default; an opt-out
++// (KAGENT_CONTEXT_DUMP=0) returns (nil, nil) so the runner skips registration.
 +func NewFromEnv(log *slog.Logger) (*plugin.Plugin, error) {
 +	if !enabled() {
++		if log != nil {
++			log.Info("ctxdump: raw context dumps disabled by env", "env", "KAGENT_CONTEXT_DUMP")
++		}
 +		return nil, nil
 +	}
 +	if log == nil {
@@ -122,79 +128,25 @@
 +	})
 +}
 +
-+// render lays the request out as plain text, in the exact order the model
-+// receives it. Nothing is summarized or elided: this file is the feed.
++// requestView is the wire-shaped view of an LLMRequest: the same keys the
++// GenerateContent API call carries — nothing added, nothing renamed from the
++// request structure itself, so the file IS the feed rather than a readable
++// retelling of it.
++type requestView struct {
++	Model    string                       `json:"model"`
++	Contents []*genai.Content             `json:"contents"`
++	Config   *genai.GenerateContentConfig `json:"config,omitempty"`
++}
++
++// render returns the request serialized as JSON, in the exact shape it is
++// handed to the model client. Zero decoration: no headers, no section
++// markers, no viewer chrome. Marshal failure returns the handler's error
++// string rather than dropping the dump.
 +func render(req *model.LLMRequest) string {
-+	var b strings.Builder
-+	fmt.Fprintf(&b, "KAGENT RAW CONTEXT WINDOW DUMP\n")
-+	fmt.Fprintf(&b, "captured: %s\n", time.Now().UTC().Format(time.RFC3339))
-+	fmt.Fprintf(&b, "model: %s\n", req.Model)
-+	fmt.Fprintf(&b, "contents: %d\n", len(req.Contents))
-+
-+	if req.Config != nil {
-+		if si := req.Config.SystemInstruction; si != nil {
-+			b.WriteString("\n===== SYSTEM INSTRUCTION =====\n")
-+			writeContent(&b, si, 0)
-+		}
-+		if req.Config.Temperature != nil {
-+			fmt.Fprintf(&b, "\n(temperature: %v)\n", *req.Config.Temperature)
-+		}
-+	}
-+
-+	b.WriteString("\n===== CONTENTS =====\n")
-+	for i, c := range req.Contents {
-+		if c == nil {
-+			continue
-+		}
-+		fmt.Fprintf(&b, "\n----- [%d] role=%s -----\n", i, c.Role)
-+		writeContent(&b, c, i)
-+	}
-+	return b.String()
-+}
-+
-+func writeContent(b *strings.Builder, c *genai.Content, _ int) {
-+	for _, p := range c.Parts {
-+		if p == nil {
-+			continue
-+		}
-+		writePart(b, p)
-+	}
-+}
-+
-+func writePart(b *strings.Builder, p *genai.Part) {
-+	switch {
-+	case p.Text != "":
-+		if p.Thought {
-+			b.WriteString("[thought]\n")
-+		}
-+		b.WriteString(p.Text)
-+		if !strings.HasSuffix(p.Text, "\n") {
-+			b.WriteString("\n")
-+		}
-+	case p.FunctionCall != nil:
-+		fmt.Fprintf(b, "[function_call] %s\n%s\n", p.FunctionCall.Name, prettyJSON(p.FunctionCall.Args))
-+	case p.FunctionResponse != nil:
-+		fmt.Fprintf(b, "[function_response] %s\n%s\n", p.FunctionResponse.Name, prettyJSON(p.FunctionResponse.Response))
-+	case p.InlineData != nil:
-+		fmt.Fprintf(b, "[inline_data] %s (%d bytes)\n", p.InlineData.MIMEType, len(p.InlineData.Data))
-+	case p.FileData != nil:
-+		fmt.Fprintf(b, "[file_data] %s %s\n", p.FileData.MIMEType, p.FileData.FileURI)
-+	case p.ExecutableCode != nil:
-+		fmt.Fprintf(b, "[executable_code] %s\n%s\n", p.ExecutableCode.Language, p.ExecutableCode.Code)
-+	case p.CodeExecutionResult != nil:
-+		fmt.Fprintf(b, "[code_execution_result] %s\n%s\n", p.CodeExecutionResult.Outcome, p.CodeExecutionResult.Output)
-+	default:
-+		b.WriteString("[empty part]\n")
-+	}
-+}
-+
-+func prettyJSON(v any) string {
-+	if v == nil {
-+		return "null"
-+	}
-+	raw, err := json.MarshalIndent(v, "", "  ")
++	view := requestView{Model: req.Model, Contents: req.Contents, Config: req.Config}
++	raw, err := json.MarshalIndent(view, "", "  ")
 +	if err != nil {
-+		return fmt.Sprintf("%v", v)
++		return fmt.Sprintf(`{"marshal_error":%q}`, err.Error())
 +	}
 +	return string(raw)
 +}
@@ -235,15 +187,15 @@
 +				// The raw-context dump goes out ahead of the event that ends the
 +				// turn: afterwards the stream is closed and nothing more can ride it.
 +				// The artifact is the exact request the model was fed this turn, as
-+				// captured by the ctxdump plugin; off entirely unless
-+				// KAGENT_CONTEXT_DUMP is set.
++				// captured by the ctxdump plugin — on by default, opt-out
++				// KAGENT_CONTEXT_DUMP=0.
 +				if dump := ctxdump.Default.Latest(sessionID); dump != nil {
 +					dumpPart := a2atype.NewTextPart(dump.Text)
 +					dumpPart.Metadata = map[string]any{ctxdump.MetadataMarker: true}
 +					artifactEvent := a2atype.NewArtifactUpdateEvent(reqCtx, "context-window",
 +						dumpPart)
-+					artifactEvent.Artifact.Name = "context-window.txt"
-+					artifactEvent.Artifact.Description = "The exact model-facing request of this turn (system instruction + contents), captured at the model call."
++					artifactEvent.Artifact.Name = "context-window.json"
++					artifactEvent.Artifact.Description = "The exact model-facing request of this turn (JSON: model, config incl. systemInstruction, contents), captured at the model call."
 +					artifactEvent.Artifact.Metadata = map[string]any{
 +						ctxdump.MetadataMarker: true,
 +						"capturedAt":           dump.At.Format(time.RFC3339),

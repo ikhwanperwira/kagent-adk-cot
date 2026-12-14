@@ -48,7 +48,7 @@ jobs:
           file: src/ui/Dockerfile
           platforms: linux/arm64
           push: true
-          tags: ${{ env.IMAGE }}:cot-9
+          tags: ${{ env.IMAGE }}:cot-10
 
       - name: Emit digest
         run: |
