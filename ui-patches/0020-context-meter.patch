@@ -32,6 +32,21 @@
    /** The turn failed. The stream ends after this. */
    | { type: "error"; error: Error };
  
+@@ -193,6 +211,14 @@
+    * through the HITL extension — see `hitl.ts` for why that is not always.
+    */
+   awaitingReply?: PendingRequest;
++  /**
++   * The most recent turn's token tally, when any settled task reports one.
++   *
++   * Read from task metadata rather than left to live frames alone, so a reader
++   * reopening a conversation sees how full it is before they add to it — the
++   * number that decides whether this box needs Compact first.
++   */
++  lastUsage?: TokenUsage;
+ }
+ 
+ export interface ChatClient {
 --- a/ui/src/api/chat/a2aMetadata.ts
 +++ b/ui/src/api/chat/a2aMetadata.ts
 @@ -3,6 +3,8 @@
@@ -83,7 +98,31 @@
  function toParts(parts: readonly A2APart[] | undefined, role?: Role): ChatPart[] {
    const result: ChatPart[] = [];
    for (const source of parts ?? []) {
-@@ -662,6 +686,7 @@
+@@ -470,6 +494,7 @@
+      * just saw rather than one from days ago.
+      */
+     let awaitingReply: PendingRequest | undefined;
++    let lastUsage: TokenUsage | undefined;
+     let pageToken = "";
+ 
+     try {
+@@ -493,10 +518,14 @@
+             // tomorrow gets the same choices the reader who watched it park did.
+             awaitingReply = pendingRequestFromStatus(task.id, task.status);
+           }
++          // Tasks are paged oldest first, so the last tally seen is the
++          // freshest — later pages simply overwrite it.
++          const tally = readUsage(task.metadata as Record<string, unknown> | undefined);
++          if (tally) lastUsage = tally;
+         }
+ 
+         const next = response.nextPageToken;
+-        if (!next) return { messages, awaitingReply };
++        if (!next) return { messages, awaitingReply, lastUsage };
+         if (next === pageToken) {
+           throw new ApiError(
+             "The API repeated the same page of conversation history instead of advancing.",
+@@ -662,6 +691,7 @@
            const event = payload.value as {
              taskId: string;
              status?: TaskStatus;
@@ -91,7 +130,7 @@
            };
            const status = event.status;
            const message = status?.message;
-@@ -699,6 +724,17 @@
+@@ -699,6 +729,17 @@
            }
  
            yield { type: "status", state, taskId: event.taskId, awaiting };
@@ -148,7 +187,19 @@
    const [isDismissing, setDismissing] = useState(false);
    // Read from a click handler, outside any render — the same reason `taskRef` is a
    // ref rather than the machine's own copy of the task id.
-@@ -380,6 +396,9 @@
+@@ -218,6 +234,11 @@
+         setPending(
+           history.awaitingReply ? { key, request: history.awaitingReply } : null,
+         );
++        // Only ever fills, never clears: a history read that predates the live
++        // turn in flight must not take its fresher tally off the meter.
++        if (history.lastUsage) {
++          setLastUsage({ key, usage: history.lastUsage });
++        }
+       })
+       .catch((cause: unknown) => {
+         if (!controller.signal.aborted) {
+@@ -380,6 +401,9 @@
                }
                dispatch({ type: "status", state: event.state, taskId: event.taskId });
                break;
@@ -158,7 +209,17 @@
              case "error":
                dispatch({ type: "error", error: event.error });
                refused = true;
-@@ -576,6 +595,7 @@
+@@ -508,6 +532,9 @@
+       const history = await getChatClient().history(conversation);
+       setTranscript((current) => mergeHistory(current, key, history.messages));
+       setPending(history.awaitingReply ? { key, request: history.awaitingReply } : null);
++      if (history.lastUsage) {
++        setLastUsage({ key, usage: history.lastUsage });
++      }
+     } catch {
+       // Silent on purpose: this is a background re-read of something already on
+       // screen. A failed poll must not replace a readable transcript with an error,
+@@ -576,6 +603,7 @@
        historyError: mine && "error" in mine ? mine.error : undefined,
        turnError: activeTurn.error,
        turnState: turnStateOf(activeTurn.phase),
@@ -166,7 +227,7 @@
        turnPhase: activeTurn.phase,
        phase: isActive(activeTurn.phase)
          ? ("streaming" as const)
-@@ -596,6 +616,7 @@
+@@ -596,6 +624,7 @@
        activeTurn,
        myQuestion,
        isDismissing,

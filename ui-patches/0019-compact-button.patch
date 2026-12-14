@@ -53,7 +53,7 @@
 +      handOffFirstMessage(created.id, {
 +        text: [
 +          `Summarize session ${id}.`,
-+          "Follow your workflow exactly: read the whole session, produce the structured summary, open the follow-up session with kagent/cot-agent, rename the summarized session to \"archived (compacted)\", and reply with the new session id.",
++          "Follow your workflow exactly: read the whole session, produce the structured summary, open the follow-up session with the same agent the summarized session belongs to, rename the summarized session to \"archived (compacted)\", and reply with the new session id.",
 +        ].join(" "),
 +        files: [],
 +      });
