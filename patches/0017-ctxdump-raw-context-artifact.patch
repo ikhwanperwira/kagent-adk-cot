@@ -1,6 +1,6 @@
 --- a/go/adk/pkg/ctxdump/ctxdump.go
 +++ b/go/adk/pkg/ctxdump/ctxdump.go
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,197 @@
 +// Package ctxdump renders the exact model-facing request of every LLM call
 +// (system instruction + contents, after every other callback has run) into a
 +// plain-text dump, so a conversation can export literally what the model is
@@ -42,39 +42,41 @@
 +	Contents     int
 +}
 +
-+// Store keeps the latest dump per session. A process-global default is used
-+// because the callback (registered by the runner) and the emitter (the A2A
-+// executor) are wired in different packages and share the same process.
++// Store keeps the latest dump. An actor process serves a single session, so
++// one slot is enough — and it sidesteps the fact that the BeforeModel
++// callback context does not reliably carry the session: keying by a value
++// that may be absent is exactly how this feature silently shipped nothing.
 +type Store struct {
 +	mu   sync.Mutex
-+	last map[string]*Dump
++	last *Dump
 +}
 +
 +// Default is the process-wide store the plugin writes to and the executor
 +// reads from.
-+var Default = &Store{last: map[string]*Dump{}}
++var Default = &Store{}
 +
 +func (s *Store) put(d *Dump) {
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
-+	s.last[d.SessionID] = d
++	s.last = d
 +}
 +
-+// Latest returns the newest dump for a session, or nil when none was captured
-+// (feature off, or the session has not made a model call yet).
-+func (s *Store) Latest(sessionID string) *Dump {
++// Latest returns the newest captured dump, or nil when none was captured
++// (feature off, or no model call has happened yet). The sessionID argument
++// is accepted for call-site readability and ignored: one session per process.
++func (s *Store) Latest(_ string) *Dump {
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
-+	return s.last[sessionID]
++	return s.last
 +}
 +
-+// Forget drops a session's dump. The executor consumes a dump by emitting it,
++// Forget drops the current dump. The executor consumes a dump by emitting it,
 +// so a later turn that dies before its first model call cannot re-emit a
 +// stale one and pass it off as its own context.
-+func (s *Store) Forget(sessionID string) {
++func (s *Store) Forget(_ string) {
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
-+	delete(s.last, sessionID)
++	s.last = nil
 +}
 +
 +// enabled reports whether dumping is configured on.
@@ -97,12 +99,12 @@
 +		if req == nil {
 +			return nil, nil
 +		}
++		// Session() is best-effort metadata only: the BeforeModel callback
++		// context does not always carry it, and the dump must not depend on
++		// a value that can silently be absent.
 +		sessionID := ""
 +		if sess := ctx.Session(); sess != nil {
 +			sessionID = sess.ID()
-+		}
-+		if sessionID == "" {
-+			return nil, nil
 +		}
 +		Default.put(&Dump{
 +			Text:         render(req),

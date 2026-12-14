@@ -63,17 +63,17 @@
 +}
 +
 +func TestStoreLatestAndForget(t *testing.T) {
-+	s := &Store{last: map[string]*Dump{}}
++	s := &Store{}
 +	if s.Latest("s1") != nil {
 +		t.Fatal("empty store must return nil")
 +	}
-+	s.put(&Dump{SessionID: "s1", Text: "one"})
-+	s.put(&Dump{SessionID: "s1", Text: "two"})
-+	if got := s.Latest("s1"); got == nil || got.Text != "two" {
++	s.put(&Dump{Text: "one"})
++	s.put(&Dump{Text: "two"})
++	if got := s.Latest("ignored"); got == nil || got.Text != "two" {
 +		t.Fatalf("Latest() = %v, want the newer dump", got)
 +	}
-+	s.Forget("s1")
-+	if s.Latest("s1") != nil {
++	s.Forget("ignored")
++	if s.Latest("ignored") != nil {
 +		t.Fatal("Forget() must drop the dump")
 +	}
 +}
