@@ -228,7 +228,7 @@
  	"github.com/kagent-dev/kagent/go/adk/pkg/mcp"
  	"github.com/kagent-dev/kagent/go/adk/pkg/models"
  	"github.com/kagent-dev/kagent/go/adk/pkg/telemetry"
-@@ -355,6 +356,32 @@
+@@ -355,6 +356,36 @@
  			stampStatusMessageTimeline(event)
  			canonicalizeADKEvent(event)
  			if endsTurn(event, err) {
@@ -251,6 +251,10 @@
 +						"contentsCount":        dump.Contents,
 +						"invocationId":         dump.InvocationID,
 +					}
++					// The constructor defaults Append=true (streaming deltas);
++					// this dump arrives whole, and appending to an artifact the
++					// task store has never seen is what failed the task.
++					artifactEvent.Append = false
 +					artifactEvent.LastChunk = true
 +					apia2a.SetTimelinePosition(artifactEvent.Artifact, dump.At)
 +					if !yield(artifactEvent, nil) {
