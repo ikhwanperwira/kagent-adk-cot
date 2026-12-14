@@ -48,7 +48,7 @@ jobs:
           file: src/go/Dockerfile
           platforms: linux/arm64
           push: true
-          tags: ${{ env.IMAGE }}:cot-8
+          tags: ${{ env.IMAGE }}:cot-9
           build-args: BUILD_PACKAGE=adk/cmd/main.go
 
       - uses: actions/setup-go@v5

@@ -1,0 +1,261 @@
+--- a/go/adk/pkg/ctxdump/ctxdump.go
++++ b/go/adk/pkg/ctxdump/ctxdump.go
+@@ -0,0 +1,195 @@
++// Package ctxdump renders the exact model-facing request of every LLM call
++// (system instruction + contents, after every other callback has run) into a
++// plain-text dump, so a conversation can export literally what the model is
++// being fed. The dump is captured in a BeforeModel callback and stashed in a
++// process-local store keyed by session; the A2A executor emits the latest
++// dump as an artifact at the end of the turn.
++//
++// Gated by KAGENT_CONTEXT_DUMP: unset or not truthy disables the feature
++// entirely (no callback, no artifact, no store growth).
++package ctxdump
++
++import (
++	"encoding/json"
++	"fmt"
++	"log/slog"
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	"google.golang.org/adk/v2/agent"
++	"google.golang.org/adk/v2/agent/llmagent"
++	"google.golang.org/adk/v2/model"
++	"google.golang.org/adk/v2/plugin"
++	"google.golang.org/genai"
++)
++
++// MetadataMarker marks the dump artifact (and its parts) so UIs can render it
++// as a download rather than as conversation text.
++const MetadataMarker = "kagent.dev/a2a/context-dump"
++
++// Dump is one captured model request.
++type Dump struct {
++	Text         string
++	SessionID    string
++	InvocationID string
++	Model        string
++	At           time.Time
++	Contents     int
++}
++
++// Store keeps the latest dump per session. A process-global default is used
++// because the callback (registered by the runner) and the emitter (the A2A
++// executor) are wired in different packages and share the same process.
++type Store struct {
++	mu   sync.Mutex
++	last map[string]*Dump
++}
++
++// Default is the process-wide store the plugin writes to and the executor
++// reads from.
++var Default = &Store{last: map[string]*Dump{}}
++
++func (s *Store) put(d *Dump) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.last[d.SessionID] = d
++}
++
++// Latest returns the newest dump for a session, or nil when none was captured
++// (feature off, or the session has not made a model call yet).
++func (s *Store) Latest(sessionID string) *Dump {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.last[sessionID]
++}
++
++// Forget drops a session's dump. The executor consumes a dump by emitting it,
++// so a later turn that dies before its first model call cannot re-emit a
++// stale one and pass it off as its own context.
++func (s *Store) Forget(sessionID string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	delete(s.last, sessionID)
++}
++
++// enabled reports whether dumping is configured on.
++func enabled() bool {
++	v := strings.ToLower(strings.TrimSpace(os.Getenv("KAGENT_CONTEXT_DUMP")))
++	return v == "1" || v == "true" || v == "yes" || v == "on"
++}
++
++// NewFromEnv builds the plugin when KAGENT_CONTEXT_DUMP is truthy, and
++// returns (nil, nil) otherwise so the runner can skip registration.
++func NewFromEnv(log *slog.Logger) (*plugin.Plugin, error) {
++	if !enabled() {
++		return nil, nil
++	}
++	if log == nil {
++		log = slog.Default()
++	}
++	log.Info("ctxdump: raw context dumps enabled", "env", "KAGENT_CONTEXT_DUMP")
++	capture := func(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
++		if req == nil {
++			return nil, nil
++		}
++		sessionID := ""
++		if sess := ctx.Session(); sess != nil {
++			sessionID = sess.ID()
++		}
++		if sessionID == "" {
++			return nil, nil
++		}
++		Default.put(&Dump{
++			Text:         render(req),
++			SessionID:    sessionID,
++			InvocationID: ctx.InvocationID(),
++			Model:        req.Model,
++			At:           time.Now().UTC(),
++			Contents:     len(req.Contents),
++		})
++		return nil, nil
++	}
++	return plugin.New(plugin.Config{
++		Name:                "ctxdump",
++		BeforeModelCallback: llmagent.BeforeModelCallback(capture),
++	})
++}
++
++// render lays the request out as plain text, in the exact order the model
++// receives it. Nothing is summarized or elided: this file is the feed.
++func render(req *model.LLMRequest) string {
++	var b strings.Builder
++	fmt.Fprintf(&b, "KAGENT RAW CONTEXT WINDOW DUMP\n")
++	fmt.Fprintf(&b, "captured: %s\n", time.Now().UTC().Format(time.RFC3339))
++	fmt.Fprintf(&b, "model: %s\n", req.Model)
++	fmt.Fprintf(&b, "contents: %d\n", len(req.Contents))
++
++	if req.Config != nil {
++		if si := req.Config.SystemInstruction; si != nil {
++			b.WriteString("\n===== SYSTEM INSTRUCTION =====\n")
++			writeContent(&b, si, 0)
++		}
++		if req.Config.Temperature != nil {
++			fmt.Fprintf(&b, "\n(temperature: %v)\n", *req.Config.Temperature)
++		}
++	}
++
++	b.WriteString("\n===== CONTENTS =====\n")
++	for i, c := range req.Contents {
++		if c == nil {
++			continue
++		}
++		fmt.Fprintf(&b, "\n----- [%d] role=%s -----\n", i, c.Role)
++		writeContent(&b, c, i)
++	}
++	return b.String()
++}
++
++func writeContent(b *strings.Builder, c *genai.Content, _ int) {
++	for _, p := range c.Parts {
++		if p == nil {
++			continue
++		}
++		writePart(b, p)
++	}
++}
++
++func writePart(b *strings.Builder, p *genai.Part) {
++	switch {
++	case p.Text != "":
++		if p.Thought {
++			b.WriteString("[thought]\n")
++		}
++		b.WriteString(p.Text)
++		if !strings.HasSuffix(p.Text, "\n") {
++			b.WriteString("\n")
++		}
++	case p.FunctionCall != nil:
++		fmt.Fprintf(b, "[function_call] %s\n%s\n", p.FunctionCall.Name, prettyJSON(p.FunctionCall.Args))
++	case p.FunctionResponse != nil:
++		fmt.Fprintf(b, "[function_response] %s\n%s\n", p.FunctionResponse.Name, prettyJSON(p.FunctionResponse.Response))
++	case p.InlineData != nil:
++		fmt.Fprintf(b, "[inline_data] %s (%d bytes)\n", p.InlineData.MIMEType, len(p.InlineData.Data))
++	case p.FileData != nil:
++		fmt.Fprintf(b, "[file_data] %s %s\n", p.FileData.MIMEType, p.FileData.FileURI)
++	case p.ExecutableCode != nil:
++		fmt.Fprintf(b, "[executable_code] %s\n%s\n", p.ExecutableCode.Language, p.ExecutableCode.Code)
++	case p.CodeExecutionResult != nil:
++		fmt.Fprintf(b, "[code_execution_result] %s\n%s\n", p.CodeExecutionResult.Outcome, p.CodeExecutionResult.Output)
++	default:
++		b.WriteString("[empty part]\n")
++	}
++}
++
++func prettyJSON(v any) string {
++	if v == nil {
++		return "null"
++	}
++	raw, err := json.MarshalIndent(v, "", "  ")
++	if err != nil {
++		return fmt.Sprintf("%v", v)
++	}
++	return string(raw)
++}
+--- a/go/adk/pkg/runner/adapter.go
++++ b/go/adk/pkg/runner/adapter.go
+@@ -15,6 +15,7 @@
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/agent"
+ 	runtimeconfig "github.com/kagent-dev/kagent/go/adk/pkg/config"
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/controllerclient"
++	"github.com/kagent-dev/kagent/go/adk/pkg/ctxdump"
+ 	kagentmemory "github.com/kagent-dev/kagent/go/adk/pkg/memory"
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/sts"
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/timeinject"
+@@ -86,6 +87,9 @@
+ 	if tp, err := timeinject.NewFromEnv(log); err == nil && tp != nil {
+ 		adkPlugins = append(adkPlugins, tp)
+ 	}
++	if dp, err := ctxdump.NewFromEnv(log); err == nil && dp != nil {
++		adkPlugins = append(adkPlugins, dp)
++	}
+ 	if stsPlugin != nil {
+ 		p, err := stsPlugin.ADKPlugin()
+ 		if err != nil {
+--- a/go/adk/pkg/a2a/executor.go
++++ b/go/adk/pkg/a2a/executor.go
+@@ -22,6 +22,7 @@
+ 	"google.golang.org/genai"
+ 
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/auth"
++	"github.com/kagent-dev/kagent/go/adk/pkg/ctxdump"
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/mcp"
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/models"
+ 	"github.com/kagent-dev/kagent/go/adk/pkg/telemetry"
+@@ -355,6 +356,32 @@
+ 			stampStatusMessageTimeline(event)
+ 			canonicalizeADKEvent(event)
+ 			if endsTurn(event, err) {
++				// The raw-context dump goes out ahead of the event that ends the
++				// turn: afterwards the stream is closed and nothing more can ride it.
++				// The artifact is the exact request the model was fed this turn, as
++				// captured by the ctxdump plugin; off entirely unless
++				// KAGENT_CONTEXT_DUMP is set.
++				if dump := ctxdump.Default.Latest(sessionID); dump != nil {
++					dumpPart := a2atype.NewTextPart(dump.Text)
++					dumpPart.Metadata = map[string]any{ctxdump.MetadataMarker: true}
++					artifactEvent := a2atype.NewArtifactUpdateEvent(reqCtx, "context-window",
++						dumpPart)
++					artifactEvent.Artifact.Name = "context-window.txt"
++					artifactEvent.Artifact.Description = "The exact model-facing request of this turn (system instruction + contents), captured at the model call."
++					artifactEvent.Artifact.Metadata = map[string]any{
++						ctxdump.MetadataMarker: true,
++						"capturedAt":           dump.At.Format(time.RFC3339),
++						"model":                dump.Model,
++						"contentsCount":        dump.Contents,
++						"invocationId":         dump.InvocationID,
++					}
++					artifactEvent.LastChunk = true
++					apia2a.SetTimelinePosition(artifactEvent.Artifact, dump.At)
++					if !yield(artifactEvent, nil) {
++						return
++					}
++					ctxdump.Default.Forget(sessionID)
++				}
+ 				e.flushTurnSpans(ctx)
+ 			}
+ 			if !yield(event, err) {

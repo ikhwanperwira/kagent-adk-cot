@@ -1,0 +1,95 @@
+--- a/ui/src/components/chat/ChatMessageItem.tsx
++++ b/ui/src/components/chat/ChatMessageItem.tsx
+@@ -1,11 +1,11 @@
+ import type { ComponentType } from "react";
+ import { Button, Tooltip, Typography } from "antd";
+ import { useCallback, useState } from "react";
+-import { Bell } from "lucide-react";
++import { Bell, Download } from "lucide-react";
+ import { useTheme } from "@emotion/react";
+ import { ExtensionSlot, useExtensionChatPartRenderers } from "@/appExtensions";
+ import type { ChatPartRendererProps, ExtensionChatPartRenderers } from "@/appExtensions";
+-import type { ChatMessage } from "@/api";
++import type { ChatMessage, ChatPart } from "@/api";
+ import { formatMessageTime } from "./messageTime";
+ import { ToolCallCard } from "./ToolCallCard";
+ import { StructuredOutputCard } from "./StructuredOutputCard";
+@@ -122,6 +122,11 @@
+         {message.parts.map((part, index) => {
+           // Empty text is a reply still streaming in, so nothing renders it yet.
+           if (part.kind === "text" && !part.text) return null;
++          // A raw-context dump is a file to take away, not a reply to read:
++          // rendering its text would replay the whole conversation inside itself.
++          if (part.kind === "text" && part.metadata?.[CONTEXT_DUMP_MARKER] === true) {
++            return <ContextDumpPart key={index} part={part} />;
++          }
+           const key = part.kind === "data" ? part.dataKind : part.kind;
+           // The key picks a renderer typed for this part; TS cannot correlate the two.
+           const Renderer = (partRenderers[key] ?? CORE_PART_RENDERERS[key]) as ComponentType<
+@@ -155,6 +160,40 @@
+   );
+ }
+ 
++/** The marker the runtime puts on the raw-context dump artifact's parts. */
++const CONTEXT_DUMP_MARKER = "kagent.dev/a2a/context-dump";
++
++/**
++ * One turn's exact model-facing request, offered as a file. The text stays in
++ * the message (history carries it), but it is never rendered inline — a dump
++ * shown in the transcript would double the conversation it describes.
++ */
++function ContextDumpPart({ part }: { part: Extract<ChatPart, { kind: "text" }> }) {
++  const theme = useTheme();
++  const download = useCallback(() => {
++    const blob = new Blob([part.text], { type: "text/plain;charset=utf-8" });
++    const url = URL.createObjectURL(blob);
++    const anchor = document.createElement("a");
++    anchor.href = url;
++    anchor.download = "context-window.txt";
++    anchor.click();
++    URL.revokeObjectURL(url);
++  }, [part.text]);
++  return (
++    <div data-testid="chat-context-dump" css={{ justifySelf: "start" }}>
++      <Button
++        size="small"
++        type="text"
++        icon={<Download size={14} aria-hidden />}
++        onClick={download}
++        css={{ color: theme.color.textMuted, fontSize: 12, paddingInline: 4 }}
++      >
++        context-window.txt ({(part.text.length / 1024).toFixed(1)} KiB)
++      </Button>
++    </div>
++  );
++}
++
+ /** The model's internal monologue: collapsible, muted, never glued to the answer. */
+ function ThoughtPart({ part }: ChatPartRendererProps<"thought">) {
+   const theme = useTheme();
+--- a/ui/src/api/chat/types.ts
++++ b/ui/src/api/chat/types.ts
+@@ -15,6 +15,8 @@
+ export interface ChatTextPart {
+   kind: "text";
+   text: string;
++  /** Extension markers the runtime put on the part (context dump, …). */
++  metadata?: Record<string, unknown>;
+ }
+ 
+ /** Structured content: a tool call, its result, or anything else non-prose. */
+--- a/ui/src/api/chat/a2aGrpcChatClient.ts
++++ b/ui/src/api/chat/a2aGrpcChatClient.ts
+@@ -215,7 +215,11 @@
+     if (metadata?.[A2A_METADATA.thought] === true) {
+       return { kind: "thought", text: content.value };
+     }
+-    return { kind: "text", text: content.value };
++    return {
++      kind: "text",
++      text: content.value,
++      ...(metadata ? { metadata } : {}),
++    };
+   }
+   if (content.case === "data") {
+     /*

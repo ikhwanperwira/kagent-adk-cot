@@ -1,0 +1,141 @@
+--- a/go/adk/pkg/ctxdump/ctxdump_test.go
++++ b/go/adk/pkg/ctxdump/ctxdump_test.go
+@@ -0,0 +1,138 @@
++package ctxdump
++
++import (
++	"strings"
++	"testing"
++
++	"google.golang.org/adk/v2/model"
++	"google.golang.org/genai"
++)
++
++func TestRenderIncludesSystemInstructionAndContents(t *testing.T) {
++	temp := float32(0.2)
++	req := &model.LLMRequest{
++		Model: "kimi-k3",
++		Contents: []*genai.Content{
++			genai.NewContentFromText("first question", genai.RoleUser),
++			genai.NewContentFromText("first answer", genai.RoleModel),
++			{
++				Role: genai.RoleUser,
++				Parts: []*genai.Part{
++					{FunctionResponse: &genai.FunctionResponse{Name: "get_session", Response: map[string]any{"id": "abc"}}},
++				},
++			},
++		},
++		Config: &genai.GenerateContentConfig{
++			SystemInstruction: genai.NewContentFromText("you are an agent", genai.RoleUser),
++			Temperature:       &temp,
++		},
++	}
++
++	out := render(req)
++	for _, want := range []string{
++		"KAGENT RAW CONTEXT WINDOW DUMP",
++		"model: kimi-k3",
++		"contents: 3",
++		"===== SYSTEM INSTRUCTION =====",
++		"you are an agent",
++		"===== CONTENTS =====",
++		"role=user",
++		"role=model",
++		"first question",
++		"first answer",
++		"[function_response] get_session",
++		`"id": "abc"`,
++		"(temperature: 0.2)",
++	} {
++		if !strings.Contains(out, want) {
++			t.Errorf("render() missing %q", want)
++		}
++	}
++	// Order: system instruction before contents, contents in order.
++	si := strings.Index(out, "SYSTEM INSTRUCTION")
++	ci := strings.Index(out, "===== CONTENTS =====")
++	if si < 0 || ci < 0 || si > ci {
++		t.Errorf("system instruction must render before contents")
++	}
++	if strings.Index(out, "first question") > strings.Index(out, "first answer") {
++		t.Errorf("contents must render in request order")
++	}
++}
++
++func TestStoreLatestAndForget(t *testing.T) {
++	s := &Store{last: map[string]*Dump{}}
++	if s.Latest("s1") != nil {
++		t.Fatal("empty store must return nil")
++	}
++	s.put(&Dump{SessionID: "s1", Text: "one"})
++	s.put(&Dump{SessionID: "s1", Text: "two"})
++	if got := s.Latest("s1"); got == nil || got.Text != "two" {
++		t.Fatalf("Latest() = %v, want the newer dump", got)
++	}
++	s.Forget("s1")
++	if s.Latest("s1") != nil {
++		t.Fatal("Forget() must drop the dump")
++	}
++}
++
++func TestEnabledGating(t *testing.T) {
++	t.Setenv("KAGENT_CONTEXT_DUMP", "")
++	if enabled() {
++		t.Error("unset must be off")
++	}
++	t.Setenv("KAGENT_CONTEXT_DUMP", "0")
++	if enabled() {
++		t.Error("0 must be off")
++	}
++	t.Setenv("KAGENT_CONTEXT_DUMP", "1")
++	if !enabled() {
++		t.Error("1 must be on")
++	}
++	t.Setenv("KAGENT_CONTEXT_DUMP", "TRUE")
++	if !enabled() {
++		t.Error("TRUE must be on")
++	}
++}
++
++func TestNewFromEnvOffReturnsNil(t *testing.T) {
++	t.Setenv("KAGENT_CONTEXT_DUMP", "")
++	p, err := NewFromEnv(nil)
++	if err != nil {
++		t.Fatalf("NewFromEnv: %v", err)
++	}
++	if p != nil {
++		t.Fatal("disabled must return a nil plugin")
++	}
++}
++
++func TestNewFromEnvOnReturnsPlugin(t *testing.T) {
++	t.Setenv("KAGENT_CONTEXT_DUMP", "1")
++	p, err := NewFromEnv(nil)
++	if err != nil {
++		t.Fatalf("NewFromEnv: %v", err)
++	}
++	if p == nil {
++		t.Fatal("enabled must return a plugin")
++	}
++}
++
++func TestRenderThoughtAndToolMarkers(t *testing.T) {
++	req := &model.LLMRequest{
++		Model: "m",
++		Contents: []*genai.Content{
++			{
++				Role: genai.RoleModel,
++				Parts: []*genai.Part{
++					{Text: "reasoning…", Thought: true},
++					{FunctionCall: &genai.FunctionCall{Name: "list_tasks", Args: map[string]any{"page": 1}}},
++				},
++			},
++		},
++	}
++	out := render(req)
++	for _, want := range []string{"[thought]", "reasoning…", "[function_call] list_tasks", `"page": 1`} {
++		if !strings.Contains(out, want) {
++			t.Errorf("render() missing %q", want)
++		}
++	}
++}
