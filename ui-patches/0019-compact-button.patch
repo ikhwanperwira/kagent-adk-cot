@@ -1,0 +1,95 @@
+--- a/ui/src/pages/AgentChatPage.tsx
++++ b/ui/src/pages/AgentChatPage.tsx
+@@ -1,7 +1,7 @@
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import { useHref, useLocation, useNavigate, useParams } from "react-router-dom";
+ import { Alert, Button, Tooltip } from "antd";
+-import { FileText, PanelRightClose, PanelRightOpen, Share2 } from "lucide-react";
++import { FileText, FoldVertical, PanelRightClose, PanelRightOpen, Share2 } from "lucide-react";
+ import { useTheme } from "@emotion/react";
+ import toast from "react-hot-toast";
+ import { ChatComposer, type ChatComposerHandle } from "@/components/chat/ChatComposer";
+@@ -15,7 +15,8 @@
+ import { ChatTranscript } from "@/components/chat/ChatTranscript";
+ import { TaskPushNotificationsModal } from "@/components/chat/TaskPushNotificationsModal";
+ import { isLifecycleBusy } from "@/components/chat/lifecycleReading";
+-import { paths } from "@/router/routes";
++import { buildPath, paths } from "@/router/routes";
++import { randomId } from "@/api/randomId";
+ import {
+   apiClient,
+   useAgentInstance,
+@@ -141,6 +142,7 @@
+ 
+   const [isSharing, setSharing] = useState(false);
+   const [isShowingDetails, setShowingDetails] = useState(false);
++  const [isCompacting, setCompacting] = useState(false);
+ 
+   const invalidateConversations = useInvalidateConversations();
+   const links = useExtensionAgentLinks();
+@@ -241,6 +243,42 @@
+   }, [id, chat.messages, checkpoints, latest]);
+ 
+   /*
++   * Hands the conversation to the context-summarizer agent and follows it there.
++   *
++   * There is no in-place compaction: the summarizer reads this session through
++   * the kagent-api tools, writes the structured summary as the first message of
++   * a fresh cot-agent session, and renames this one "archived (compacted)".
++   * What the button does is only the handoff — a new session with the
++   * summarizer carrying this session's id — because the chat page already knows
++   * how to send a first message, and the summarizer's own transcript is the
++   * honest progress indicator for a job that can take a minute.
++   */
++  const compactChat = useCallback(async () => {
++    if (!id || isCompacting) return;
++    setCompacting(true);
++    try {
++      const created = await apiClient.agentInstances.create({
++        agent: { namespace: "kagent", name: "context-summarizer" },
++        requestId: randomId(),
++        name: `compact ${id.slice(0, 8)}`,
++      });
++      handOffFirstMessage(created.id, {
++        text: [
++          `Summarize session ${id}.`,
++          "Follow your workflow exactly: read the whole session, produce the structured summary, open the follow-up session with kagent/cot-agent, rename the summarized session to \"archived (compacted)\", and reply with the new session id.",
++        ].join(" "),
++        files: [],
++      });
++      navigate(buildPath(paths.agentChat, { id: created.id }));
++    } catch (cause: unknown) {
++      const reason = cause instanceof Error ? cause.message : String(cause);
++      console.error("Could not start the compaction session:", cause);
++      toast.error(`Could not start compaction: ${reason}`);
++      setCompacting(false);
++    }
++  }, [id, isCompacting, navigate]);
++
++  /*
+    * Removes a saved boundary.
+    *
+    * The mark this page holds for it goes too: `savedHere` is what draws the line for
+@@ -515,6 +553,22 @@
+             gutterActions={
+               conversation ? (
+                 <>
++                {/* Above Share: it ends this conversation's growth, so it sits
++                    first in the gutter, and it stays disabled while a turn is
++                    running — compacting mid-turn would summarize a half-written
++                    answer. */}
++                <Tooltip title="Compact into a new session" placement="right">
++                  <Button
++                    type="text"
++                    size="small"
++                    disabled={isCompacting || isBusy}
++                    icon={<FoldVertical size={16} aria-hidden />}
++                    onClick={compactChat}
++                    aria-label="Compact into a new session"
++                    data-testid="chat-compact"
++                    css={iconControlStyles(theme)}
++                  />
++                </Tooltip>
+                 <Tooltip title="Share this conversation" placement="right">
+                   <Button
+                     type="text"

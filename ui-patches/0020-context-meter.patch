@@ -1,0 +1,284 @@
+--- a/ui/src/api/chat/types.ts
++++ b/ui/src/api/chat/types.ts
+@@ -91,6 +91,22 @@
+   | "failed"
+   | "canceled";
+ 
++/**
++ * Token usage of one completed turn, as the runtime reports it on the terminal
++ * status update (kagent usage extension, `https://kagent.dev/extensions/usage/v1`).
++ *
++ * `inputTokens` of the latest turn is the cheapest honest proxy for how full the
++ * conversation's context window is: every turn re-reads the whole history, so
++ * last turn's input is roughly this turn's starting size.
++ */
++export interface TokenUsage {
++  inputTokens: number;
++  outputTokens: number;
++  reasoningTokens: number;
++  cachedInputTokens: number;
++  totalTokens: number;
++}
++
+ export type ChatEvent =
+   /** A complete message arrived. */
+   | { type: "message"; message: ChatMessage }
+@@ -106,6 +122,8 @@
+    * rather than only after a reload.
+    */
+   | { type: "status"; state: ChatTurnState; taskId?: string; awaiting?: PendingRequest }
++  /** A turn settled and reported its token usage. */
++  | { type: "usage"; usage: TokenUsage }
+   /** The turn failed. The stream ends after this. */
+   | { type: "error"; error: Error };
+ 
+--- a/ui/src/api/chat/a2aMetadata.ts
++++ b/ui/src/api/chat/a2aMetadata.ts
+@@ -3,6 +3,8 @@
+   partType: "kagent.dev/a2a/part-type",
+   timelinePosition: "kagent.dev/a2a/timeline-position",
+   thought: "kagent.dev/a2a/thought",
++  /** Extension URI the runtime puts its per-turn token tally under. */
++  usage: "https://kagent.dev/extensions/usage/v1",
+ } as const;
+ 
+ export function metadataString(
+--- a/ui/src/api/chat/a2aGrpcChatClient.ts
++++ b/ui/src/api/chat/a2aGrpcChatClient.ts
+@@ -84,6 +84,7 @@
+   ChatPart,
+   ChatTurnState,
+   SendMessageInput,
++  TokenUsage,
+ } from "./types";
+ 
+ /** The header the controller validates a share token from. */
+@@ -297,6 +298,29 @@
+   return "unknown";
+ }
+ 
++/*
++ * The usage extension payload as the runtime writes it: snake-case JSON under
++ * the extension URI, every count optional in principle — a runtime that knows
++ * no better sends zeroes, and a frame without the key means "no tally yet",
++ * which is the only case worth dropping on the floor.
++ */
++function readUsage(metadata: Record<string, unknown> | undefined): TokenUsage | undefined {
++  const raw = metadata?.[A2A_METADATA.usage];
++  if (!raw || typeof raw !== "object") return undefined;
++  const tally = raw as Record<string, unknown>;
++  const count = (key: string): number => {
++    const value = tally[key];
++    return typeof value === "number" && Number.isFinite(value) ? value : 0;
++  };
++  return {
++    inputTokens: count("inputTokens"),
++    outputTokens: count("outputTokens"),
++    reasoningTokens: count("reasoningTokens"),
++    cachedInputTokens: count("cachedInputTokens"),
++    totalTokens: count("totalTokens"),
++  };
++}
++
+ function toParts(parts: readonly A2APart[] | undefined, role?: Role): ChatPart[] {
+   const result: ChatPart[] = [];
+   for (const source of parts ?? []) {
+@@ -662,6 +686,7 @@
+           const event = payload.value as {
+             taskId: string;
+             status?: TaskStatus;
++            metadata?: Record<string, unknown>;
+           };
+           const status = event.status;
+           const message = status?.message;
+@@ -699,6 +724,17 @@
+           }
+ 
+           yield { type: "status", state, taskId: event.taskId, awaiting };
++
++          /*
++           * The usage extension rides the terminal status update's metadata, one
++           * tally for the whole task. Forwarded whenever present — terminal or not
++           * — because the runtime replaces rather than accumulates it, so the last
++           * frame with a value is the accurate one either way.
++           */
++          const usage = readUsage(event.metadata);
++          if (usage) {
++            yield { type: "usage", usage };
++          }
+           continue;
+         }
+ 
+--- a/ui/src/api/hooks/useChat.ts
++++ b/ui/src/api/hooks/useChat.ts
+@@ -67,6 +67,7 @@
+   ChatMessage,
+   ChatPart,
+   ChatTurnState,
++  TokenUsage,
+ } from "../chat/types";
+ 
+ /** What the conversation is doing, from the UI's point of view. */
+@@ -96,6 +97,12 @@
+   refreshTranscript: () => Promise<void>;
+   /** The last turn failed. Cleared when a new turn starts. */
+   turnError?: Error;
++  /**
++   * Token tally of the latest turn the runtime reported, undefined until the
++   * first turn of this visit settles — usage arrives on live status frames
++   * only, so a conversation opened after the fact has no honest number yet.
++   */
++  lastUsage?: TokenUsage;
+   /** Lifecycle of the turn in flight, or of the last one to finish. */
+   turnState: ChatTurnState | "idle";
+   /**
+@@ -173,6 +180,15 @@
+   const [pending, setPending] = useState<{ key: string; request: PendingRequest } | null>(
+     null,
+   );
++  /*
++   * The latest token tally the runtime reported, tagged with whose it is.
++   *
++   * Not derived from the history read: usage arrives only on live status frames,
++   * so a conversation opened after the fact shows nothing until its next turn
++   * settles — which is honest, because an estimate from message lengths would be
++   * a guess wearing a number's clothes.
++   */
++  const [lastUsage, setLastUsage] = useState<{ key: string; usage: TokenUsage } | null>(null);
+   const [isDismissing, setDismissing] = useState(false);
+   // Read from a click handler, outside any render — the same reason `taskRef` is a
+   // ref rather than the machine's own copy of the task id.
+@@ -380,6 +396,9 @@
+               }
+               dispatch({ type: "status", state: event.state, taskId: event.taskId });
+               break;
++            case "usage":
++              setLastUsage({ key, usage: event.usage });
++              break;
+             case "error":
+               dispatch({ type: "error", error: event.error });
+               refused = true;
+@@ -576,6 +595,7 @@
+       historyError: mine && "error" in mine ? mine.error : undefined,
+       turnError: activeTurn.error,
+       turnState: turnStateOf(activeTurn.phase),
++      lastUsage: lastUsage && lastUsage.key === key ? lastUsage.usage : undefined,
+       turnPhase: activeTurn.phase,
+       phase: isActive(activeTurn.phase)
+         ? ("streaming" as const)
+@@ -596,6 +616,7 @@
+       activeTurn,
+       myQuestion,
+       isDismissing,
++      lastUsage,
+       send,
+       cancel,
+       dismissQuestion,
+--- a/ui/src/pages/AgentChatPage.tsx
++++ b/ui/src/pages/AgentChatPage.tsx
+@@ -17,6 +17,7 @@
+ import { isLifecycleBusy } from "@/components/chat/lifecycleReading";
+ import { buildPath, paths } from "@/router/routes";
+ import { randomId } from "@/api/randomId";
++import { env } from "@/env";
+ import {
+   apiClient,
+   useAgentInstance,
+@@ -88,6 +89,29 @@
+ /** Stable, so a page with nothing saved does not re-derive its marks every render. */
+ const NO_MARKS: SavedMarks = { marks: new Map() };
+ 
++/*
++ * Token tallies read as magnitudes, not counts: nobody compares 18,432 with
++ * 19,107 by eye, but 18k and 19k are immediate. Exact numbers stay one hover
++ * away in the meter's title.
++ */
++function formatTokenCount(tokens: number): string {
++  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
++  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
++  return String(tokens);
++}
++
++/*
++ * How full the window is, against the deployment's stated size. Invalid or
++ * absent configuration reads as "no ceiling known" (1), which keeps the meter
++ * quiet rather than alarmed — a gauge that cries wolf on a bad setting teaches
++ * the reader to ignore it.
++ */
++function contextFullness(inputTokens: number): number {
++  const window_ = Number(env("CONTEXT_WINDOW_TOKENS"));
++  if (!Number.isFinite(window_) || window_ <= 0) return 0;
++  return inputTokens / window_;
++}
++
+ export function AgentChatPage() {
+   const theme = useTheme();
+   const navigate = useNavigate();
+@@ -729,6 +753,34 @@
+               gap: theme.space(1),
+             }}
+           >
++            {/* Context fullness, where the next message is written: last turn's
++                input is roughly this turn's starting size, so that is the number
++                named. Absent until the first turn settles — there is no honest
++                zero before the runtime reports one. */}
++            {chat.lastUsage ? (
++              <div
++                data-testid="chat-context-meter"
++                title={`Last turn: ${chat.lastUsage.inputTokens.toLocaleString()} in / ${chat.lastUsage.outputTokens.toLocaleString()} out — ${Math.round(contextFullness(chat.lastUsage.inputTokens) * 100)}% of the configured window`}
++                css={{
++                  justifySelf: "end",
++                  fontSize: 12,
++                  /* Muted while there is room, amber past 70%, red past 90% —
++                     the two points at which "compact soon" and "compact now"
++                     stop being interchangeable. */
++                  color:
++                    contextFullness(chat.lastUsage.inputTokens) > 0.9
++                      ? theme.color.danger
++                      : contextFullness(chat.lastUsage.inputTokens) > 0.7
++                        ? theme.color.warning
++                        : theme.color.textMuted,
++                  lineHeight: 1,
++                  /* Out of the grid's gap rhythm: it is a gauge, not a control. */
++                  marginBottom: -theme.space(1),
++                }}
++              >
++                ctx {formatTokenCount(chat.lastUsage.inputTokens)}
++              </div>
++            ) : null}
+             <ChatComposer
+               ref={composerRef}
+               send={chat.send}
+--- a/ui/src/env.ts
++++ b/ui/src/env.ts
+@@ -22,6 +22,14 @@
+   SSO_REDIRECT_PATH: string;
+   /** Chat stream inactivity timeout, in milliseconds, before the client aborts. */
+   STREAM_TIMEOUT_MS: string;
++  /**
++   * The context window of the deployed model, in tokens, for the chat context
++   * meter's fill level. A setting rather than a discovery because nothing on
++   * the wire reports it: the usage tally counts what was spent, never what is
++   * available. Default is deliberately conservative; set the model's real
++   * window per deployment.
++   */
++  CONTEXT_WINDOW_TOKENS: string;
+   /** `"true"` serves the whole API from in-browser fixtures. */
+   ENABLE_MOCK_UI: string;
+   /** Public path prefix the UI is served under, e.g. `/ui`; empty at the root. */
+@@ -44,6 +52,7 @@
+   API_BASE_URL: "KAGENT_UI_API_BASE_URL",
+   SSO_REDIRECT_PATH: "KAGENT_UI_SSO_REDIRECT_PATH",
+   STREAM_TIMEOUT_MS: "KAGENT_UI_STREAM_TIMEOUT_MS",
++  CONTEXT_WINDOW_TOKENS: "KAGENT_UI_CONTEXT_WINDOW_TOKENS",
+   ENABLE_MOCK_UI: "KAGENT_UI_ENABLE_MOCK",
+   BASE_PATH: "KAGENT_UI_BASE_PATH",
+ } as const satisfies Record<keyof EnvironmentVariables, string>;
+@@ -57,6 +66,7 @@
+   API_BASE_URL: "/api",
+   SSO_REDIRECT_PATH: "/oauth2/start",
+   STREAM_TIMEOUT_MS: "1800000",
++  CONTEXT_WINDOW_TOKENS: "128000",
+   ENABLE_MOCK_UI: "false",
+   BASE_PATH: "",
+ };
