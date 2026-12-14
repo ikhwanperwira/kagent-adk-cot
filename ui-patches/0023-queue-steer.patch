@@ -1,0 +1,223 @@
+--- a/ui/src/components/chat/ChatComposer.tsx
++++ b/ui/src/components/chat/ChatComposer.tsx
+@@ -2,7 +2,7 @@
+ import { Button, Input, Space, Tooltip } from "antd";
+ import type { TextAreaRef } from "antd/es/input/TextArea";
+ import { useTheme } from "@emotion/react";
+-import { Paperclip, Save, Send, Square } from "lucide-react";
++import { Clock3, FastForward, Paperclip, Save, Send, Square } from "lucide-react";
+ import type { ChatController } from "@/api";
+ import { ACCEPTED_FILES, LinkFile, mediaTypeOf, stageFiles, textLinks } from "@/api/chat/attachments";
+ import { randomId } from "@/api/randomId";
+@@ -39,6 +39,9 @@
+   send,
+   isStreaming = false,
+   onCancel,
++  onQueue,
++  onSteer,
++  queueCount = 0,
+   onCheckpoint,
+   canCheckpoint = false,
+   isCheckpointing = false,
+@@ -53,6 +56,16 @@
+   /** Absent before a conversation exists — there is no stream to stop. */
+   onCancel?: ChatController["cancel"];
+   /**
++   * While a turn runs, submit becomes "queue": the message waits and is sent
++   * by the page when the turn ends. Enter alone never stops a running turn —
++   * the button does.
++   */
++  onQueue?: (text: string, files: File[]) => void;
++  /** Absent until something is queued: steer = stop the turn and send what waits. */
++  onSteer?: () => void;
++  /** How many messages wait in the queue — rendered on the Queue button. */
++  queueCount?: number;
++  /**
+    * Saves the conversation's current turn boundary, so a fork can start from it.
+    *
+    * The caller pins the latest displayed task. Creation fails if another turn
+@@ -139,7 +152,18 @@
+ 
+   async function submit() {
+     const text = draft.trim();
+-    if ((!text && !files.length) || isStreaming || disabled) return;
++    if ((!text && !files.length) || disabled) return;
++    // A running turn never eats a message directly: Enter either queues it
++    // (composer keeps the draft flowing) or does nothing when the box is
++    // empty, so a stray keystroke can never interrupt the turn.
++    if (isStreaming) {
++      if (onQueue) {
++        onQueue(text, canAttach ? [...files, ...textLinks(text).map((url) => new LinkFile(url))] : files);
++        setDraft("");
++        setStaged({ files: [] });
++      }
++      return;
++    }
+     // Cleared before awaiting so the box is ready for the next message
+     // immediately, rather than holding text that has already been sent.
+     setDraft("");
+@@ -277,13 +301,38 @@
+             </Tooltip>
+           ) : null}
+           {isStreaming && onCancel ? (
+-            <Button
+-              data-testid="chat-cancel"
+-              icon={<Square size={14} />}
+-              onClick={() => void onCancel()}
+-            >
+-              Stop
+-            </Button>
++            /*
++             * One button, three verbs, chosen by where a message is sitting:
++             * draft has text → Queue (park it); queue has waiting messages and
++             * the box is empty → Steer (stop and send them); otherwise →
++             * Stop (just stop). The reader's intent is always visible on the
++             * label, so nobody cancels by accident.
++             */
++            draft.trim() !== "" && onQueue ? (
++              <Button
++                data-testid="chat-queue"
++                icon={<Clock3 size={14} />}
++                onClick={() => void submit()}
++              >
++                Queue{queueCount > 0 ? ` (${queueCount})` : ""}
++              </Button>
++            ) : queueCount > 0 && onSteer ? (
++              <Button
++                data-testid="chat-steer"
++                icon={<FastForward size={14} />}
++                onClick={onSteer}
++              >
++                Steer
++              </Button>
++            ) : (
++              <Button
++                data-testid="chat-cancel"
++                icon={<Square size={14} />}
++                onClick={() => void onCancel()}
++              >
++                Stop
++              </Button>
++            )
+           ) : (
+             <Button
+               type="primary"
+--- a/ui/src/components/chat/ChatComposer.test.tsx
++++ b/ui/src/components/chat/ChatComposer.test.tsx
+@@ -36,3 +36,56 @@
+     expect(files).toEqual([]);
+   });
+ });
++
++describe("ChatComposer while a turn runs (queue / steer / stop)", () => {
++  function renderBusy(overrides: Record<string, unknown> = {}) {
++    const send = vi.fn<(text: string, files: File[]) => Promise<void>>(async () => {});
++    const onCancel = vi.fn(async () => {});
++    const onQueue = vi.fn<(text: string, files: File[]) => void>(() => {});
++    const onSteer = vi.fn(() => {});
++    render(
++      <ThemeProvider theme={themeFor("dark")}>
++        <ChatComposer
++          send={send}
++          isStreaming
++          onCancel={onCancel}
++          onQueue={onQueue}
++          onSteer={onSteer}
++          queueCount={0}
++          {...overrides}
++        />
++      </ThemeProvider>,
++    );
++    return { send, onCancel, onQueue, onSteer };
++  }
++
++  it("shows Stop while running with an empty box and empty queue", () => {
++    renderBusy();
++    expect(screen.getByTestId("chat-cancel")).toBeInTheDocument();
++  });
++
++  it("typing flips the button to Queue, and it parks the draft instead of sending", async () => {
++    const { send, onQueue } = renderBusy();
++    fireEvent.change(screen.getByTestId("chat-input"), { target: { value: "hold this" } });
++    const queue = screen.getByTestId("chat-queue");
++    expect(queue).toHaveTextContent("Queue");
++    fireEvent.click(queue);
++    await waitFor(() => expect(onQueue).toHaveBeenCalledWith("hold this", []));
++    expect(send).not.toHaveBeenCalled();
++  });
++
++  it("shows Steer when something is queued and the box is empty", () => {
++    renderBusy({ queueCount: 2 });
++    const steer = screen.getByTestId("chat-steer");
++    fireEvent.click(steer);
++  });
++
++  it("Enter queues the draft but never stops the turn", async () => {
++    const { onCancel, onQueue } = renderBusy();
++    const input = screen.getByTestId("chat-input");
++    fireEvent.change(input, { target: { value: "by enter" } });
++    fireEvent.keyDown(input, { key: "Enter", code: "Enter", keyCode: 13 });
++    await waitFor(() => expect(onQueue).toHaveBeenCalledWith("by enter", []));
++    expect(onCancel).not.toHaveBeenCalled();
++  });
++});
+--- a/ui/src/pages/AgentChatPage.tsx
++++ b/ui/src/pages/AgentChatPage.tsx
+@@ -451,6 +451,47 @@
+   const composerRef = useRef<ChatComposerHandle>(null);
+ 
+   /*
++   * Messages parked while a turn runs, first-in first-out, per conversation.
++   *
++   * "Steer" is deliberately not a separate action: the steer button only
++   * cancels the running turn, and this drain is what delivers the queued
++   * message as the next turn — one delivery path everywhere. The queued
++   * message is sent exactly once because it is shifted out of the queue the
++   * moment it is handed to the controller.
++   */
++  const [pendingQueue, setPendingQueue] = useState<{
++    key: string | undefined;
++    items: { text: string; files: File[] }[];
++  }>({ key: undefined, items: [] });
++  const queuedItems = pendingQueue.key === id ? pendingQueue.items : [];
++
++  const prevPhaseRef = useRef(chat.phase);
++  useEffect(() => {
++    const prev = prevPhaseRef.current;
++    prevPhaseRef.current = chat.phase;
++    if (prev !== "streaming" || chat.phase !== "idle") return;
++    if (!id || pendingQueue.key !== id || pendingQueue.items.length === 0) return;
++    const [head, ...rest] = pendingQueue.items;
++    // Deferred past the render's own commit: updating queue state synchronously
++    // inside the effect would cascade a second render into the same frame.
++    queueMicrotask(() => {
++      setPendingQueue({ key: id, items: rest });
++      void chat.send(head.text, head.files);
++    });
++  }, [chat.phase, pendingQueue, id, chat]);
++
++  const onQueue = useCallback(
++    (text: string, files: File[]) => {
++      setPendingQueue((current) => ({
++        key: id,
++        items: [...(current.key === id ? current.items : []), { text, files }],
++      }));
++    },
++    [id],
++  );
++  const onSteer = useCallback(() => void chat.cancel(), [chat]);
++
++  /*
+    * Opening a conversation puts the caret in its box.
+    *
+    * Not `autoFocus` on the composer, which fires once when it mounts — and it mounts
+@@ -834,6 +875,9 @@
+               send={chat.send}
+               isStreaming={chat.phase === "streaming"}
+               onCancel={chat.cancel}
++              onQueue={onQueue}
++              onSteer={onSteer}
++              queueCount={queuedItems.length}
+               canAttach={canAttach}
+               key={id}
+               onCheckpoint={checkpointChat}
