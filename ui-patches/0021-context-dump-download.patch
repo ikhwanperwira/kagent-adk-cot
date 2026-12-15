@@ -1,19 +1,13 @@
 --- a/ui/src/components/chat/ChatMessageItem.tsx
 +++ b/ui/src/components/chat/ChatMessageItem.tsx
-@@ -1,11 +1,11 @@
+@@ -1,6 +1,6 @@
  import type { ComponentType } from "react";
  import { Button, Tooltip, Typography } from "antd";
- import { useCallback, useState } from "react";
--import { Bell } from "lucide-react";
-+import { Bell, Download } from "lucide-react";
+-import { useCallback, useState } from "react";
++import { useCallback, useMemo, useState } from "react";
+ import { Bell } from "lucide-react";
  import { useTheme } from "@emotion/react";
  import { ExtensionSlot, useExtensionChatPartRenderers } from "@/appExtensions";
- import type { ChatPartRendererProps, ExtensionChatPartRenderers } from "@/appExtensions";
--import type { ChatMessage } from "@/api";
-+import type { ChatMessage, ChatPart } from "@/api";
- import { formatMessageTime } from "./messageTime";
- import { ToolCallCard } from "./ToolCallCard";
- import { StructuredOutputCard } from "./StructuredOutputCard";
 @@ -14,6 +14,7 @@
  import { AskUserRecord } from "./AskUserRecord";
  import { AttachmentChip } from "./AttachmentChip";
@@ -22,59 +16,33 @@
  
  const { Text } = Typography;
  
-@@ -122,6 +123,11 @@
-         {message.parts.map((part, index) => {
+@@ -49,6 +50,17 @@
+   const isQuestionRecord = message.parts.some((part) => part.kind === "ask_user");
+   const text = messageText(message);
+   const partRenderers = useExtensionChatPartRenderers();
++  /*
++   * Raw-context dumps never render inline: they are taken from the gutter's
++   * Export button, and a per-turn artifact chip in the transcript was just
++   * noise repeating the same affordance at every turn.
++   * The part metadata still flows in (that is where Export reads the dump).
++   */
++  const visibleParts = useMemo(
++    () => message.parts.filter((part) => !(part.kind === "text" && part.metadata?.[A2A_METADATA.contextDump] === true)),
++    [message.parts],
++  );
++  if (visibleParts.length === 0) return null;
+ 
+   return (
+     <article
+@@ -119,7 +131,7 @@
+           width: isUser && !isQuestionRecord ? "auto" : "100%",
+         }}
+       >
+-        {message.parts.map((part, index) => {
++        {visibleParts.map((part, index) => {
            // Empty text is a reply still streaming in, so nothing renders it yet.
            if (part.kind === "text" && !part.text) return null;
-+          // A raw-context dump is a file to take away, not a reply to read:
-+          // rendering its text would replay the whole conversation inside itself.
-+          if (part.kind === "text" && part.metadata?.[CONTEXT_DUMP_MARKER] === true) {
-+            return <ContextDumpPart key={index} part={part} />;
-+          }
            const key = part.kind === "data" ? part.dataKind : part.kind;
-           // The key picks a renderer typed for this part; TS cannot correlate the two.
-           const Renderer = (partRenderers[key] ?? CORE_PART_RENDERERS[key]) as ComponentType<
-@@ -155,6 +161,40 @@
-   );
- }
- 
-+/** The marker the runtime puts on the raw-context dump artifact's parts. */
-+const CONTEXT_DUMP_MARKER = A2A_METADATA.contextDump;
-+
-+/**
-+ * One turn's exact model-facing request, offered as a file. The text stays in
-+ * the message (history carries it), but it is never rendered inline — a dump
-+ * shown in the transcript would double the conversation it describes.
-+ */
-+function ContextDumpPart({ part }: { part: Extract<ChatPart, { kind: "text" }> }) {
-+  const theme = useTheme();
-+  const download = useCallback(() => {
-+    const blob = new Blob([part.text], { type: "text/plain;charset=utf-8" });
-+    const url = URL.createObjectURL(blob);
-+    const anchor = document.createElement("a");
-+    anchor.href = url;
-+    anchor.download = "context-window.json";
-+    anchor.click();
-+    URL.revokeObjectURL(url);
-+  }, [part.text]);
-+  return (
-+    <div data-testid="chat-context-dump" css={{ justifySelf: "start" }}>
-+      <Button
-+        size="small"
-+        type="text"
-+        icon={<Download size={14} aria-hidden />}
-+        onClick={download}
-+        css={{ color: theme.color.textMuted, fontSize: 12, paddingInline: 4 }}
-+      >
-+        context-window.json ({(part.text.length / 1024).toFixed(1)} KiB)
-+      </Button>
-+    </div>
-+  );
-+}
-+
- /** The model's internal monologue: collapsible, muted, never glued to the answer. */
- function ThoughtPart({ part }: ChatPartRendererProps<"thought">) {
-   const theme = useTheme();
 --- a/ui/src/api/chat/types.ts
 +++ b/ui/src/api/chat/types.ts
 @@ -15,6 +15,8 @@
